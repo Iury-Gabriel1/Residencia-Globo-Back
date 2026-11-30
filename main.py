@@ -11,7 +11,7 @@ from collections import defaultdict
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy import delete, select
@@ -30,7 +30,10 @@ from database import (
 from transcription import (
     MAX_PCM_DURATION_SECONDS,
     MODEL_NAME,
+    NEMOTRON_MODEL_ID,
     SAMPLE_RATE as REALTIME_AUDIO_SAMPLE_RATE,
+    TRANSCRIPTION_MODELS,
+    preload_model,
     transcribe_audio_bytes,
     transcribe_pcm16_bytes,
 )
@@ -49,6 +52,13 @@ allowed_origins = [
 connections: dict[str, set[WebSocket]] = defaultdict(set)
 session_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 active_transcription_sessions: set[str] = set()
+model_warmup_task: asyncio.Task[None] | None = None
+
+
+def transcription_model_label(model: str) -> str:
+    if model == "whisper":
+        return f"faster-whisper:{MODEL_NAME}"
+    return NEMOTRON_MODEL_ID
 
 
 class ScriptPage(BaseModel):
@@ -108,9 +118,18 @@ class RundownImport(BaseModel):
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    global model_warmup_task
     await init_database()
+    model_warmup_task = asyncio.create_task(warm_transcription_model())
     yield
     await close_database()
+
+
+async def warm_transcription_model() -> None:
+    try:
+        await run_in_threadpool(preload_model)
+    except Exception:
+        logger.exception("Falha ao carregar o modelo local de transcrição.")
 
 
 app = FastAPI(
@@ -342,7 +361,12 @@ async def health() -> dict[str, str]:
 
 
 @app.post("/api/transcriptions")
-async def transcribe_audio(audio: UploadFile = File(...)) -> dict[str, str]:
+async def transcribe_audio(
+    audio: UploadFile = File(...), model: str = Form("whisper")
+) -> dict[str, str]:
+    if model not in TRANSCRIPTION_MODELS:
+        raise HTTPException(status_code=400, detail="Modelo de transcrição inválido.")
+
     filename = audio.filename or ""
     extension = os.path.splitext(filename)[1].lower()
     if extension not in SUPPORTED_AUDIO_EXTENSIONS:
@@ -358,24 +382,34 @@ async def transcribe_audio(audio: UploadFile = File(...)) -> dict[str, str]:
         raise HTTPException(status_code=413, detail="O arquivo de áudio excede o limite de 25 MB.")
 
     try:
-        text = await run_in_threadpool(transcribe_audio_bytes, contents, extension)
-    except Exception:
+        text = await run_in_threadpool(
+            transcribe_audio_bytes, contents, extension, model
+        )
+    except Exception as error:
         logger.exception("Falha na transcrição do arquivo %s", filename)
         raise HTTPException(
             status_code=503,
-            detail="O modelo local de transcrição não conseguiu processar o áudio.",
+            detail=f"O modelo local de transcrição não conseguiu processar o áudio: {error}",
         ) from None
 
-    return {"text": text, "model": f"faster-whisper:{MODEL_NAME}"}
+    return {"text": text, "model": transcription_model_label(model)}
 
 
 @app.websocket("/ws/{session_id}/transcription")
-async def realtime_transcription_endpoint(websocket: WebSocket, session_id: str) -> None:
+async def realtime_transcription_endpoint(
+    websocket: WebSocket, session_id: str, model: str = "whisper"
+) -> None:
     origin = websocket.headers.get("origin")
     if origin and origin not in allowed_origins:
         await websocket.close(code=1008, reason="Origem não permitida.")
         return
     await websocket.accept()
+    if model not in TRANSCRIPTION_MODELS:
+        await websocket.send_json(
+            {"type": "error", "message": "Modelo de transcrição inválido."}
+        )
+        await websocket.close(code=1008, reason="Modelo de transcrição inválido.")
+        return
     if session_id in active_transcription_sessions:
         await websocket.send_json(
             {"type": "error", "message": "Já existe um acompanhamento de áudio nesta sessão."}
@@ -385,14 +419,62 @@ async def realtime_transcription_endpoint(websocket: WebSocket, session_id: str)
 
     active_transcription_sessions.add(session_id)
     audio_buffer = bytearray()
+    transcription_tasks: set[asyncio.Task[None]] = set()
+    websocket_send_lock = asyncio.Lock()
     try:
         await websocket.send_json(
             {
                 "type": "session.updated",
-                "model": f"faster-whisper:{MODEL_NAME}",
+                "model": transcription_model_label(model),
                 "sample_rate": REALTIME_AUDIO_SAMPLE_RATE,
             }
         )
+
+        async def send_event(message: dict[str, Any]) -> None:
+            async with websocket_send_lock:
+                if websocket.client_state == WebSocketState.CONNECTED:
+                    await websocket.send_json(message)
+
+        async def process_transcription(item_id: str, audio_bytes: bytes) -> None:
+            await send_event(
+                {"type": "input_audio_buffer.committed", "item_id": item_id}
+            )
+            await send_event(
+                {
+                    "type": "transcription.started",
+                    "item_id": item_id,
+                    "message": "Transcrevendo localmente; aguarde o resultado deste trecho.",
+                }
+            )
+            try:
+                transcript = await run_in_threadpool(
+                    transcribe_pcm16_bytes, audio_bytes, REALTIME_AUDIO_SAMPLE_RATE, model
+                )
+            except Exception as error:
+                logger.exception("Falha na transcrição ao vivo da sessão %s", session_id)
+                await send_event(
+                    {
+                        "type": "error",
+                        "message": f"Não foi possível transcrever este trecho: {error}",
+                    }
+                )
+                return
+            if transcript:
+                await send_event(
+                    {
+                        "type": "conversation.item.input_audio_transcription.delta",
+                        "item_id": item_id,
+                        "delta": transcript,
+                    }
+                )
+            await send_event(
+                {
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": item_id,
+                    "transcript": transcript,
+                }
+            )
+
         while True:
             raw_message = await websocket.receive_text()
             try:
@@ -443,39 +525,9 @@ async def realtime_transcription_endpoint(websocket: WebSocket, session_id: str)
                 continue
 
             item_id = uuid.uuid4().hex
-            await websocket.send_json(
-                {"type": "input_audio_buffer.committed", "item_id": item_id}
-            )
-            await websocket.send_json(
-                {
-                    "type": "transcription.started",
-                    "item_id": item_id,
-                    "message": "Transcrevendo localmente; o primeiro trecho pode demorar enquanto o modelo inicia.",
-                }
-            )
-            try:
-                transcript = await run_in_threadpool(transcribe_pcm16_bytes, audio_bytes)
-            except Exception:
-                logger.exception("Falha na transcrição ao vivo da sessão %s", session_id)
-                await websocket.send_json(
-                    {"type": "error", "message": "Não foi possível transcrever este trecho de áudio."}
-                )
-                break
-            if transcript:
-                await websocket.send_json(
-                    {
-                        "type": "conversation.item.input_audio_transcription.delta",
-                        "item_id": item_id,
-                        "delta": transcript,
-                    }
-                )
-            await websocket.send_json(
-                {
-                    "type": "conversation.item.input_audio_transcription.completed",
-                    "item_id": item_id,
-                    "transcript": transcript,
-                }
-            )
+            task = asyncio.create_task(process_transcription(item_id, audio_bytes))
+            transcription_tasks.add(task)
+            task.add_done_callback(transcription_tasks.discard)
     except WebSocketDisconnect:
         pass
     except Exception:

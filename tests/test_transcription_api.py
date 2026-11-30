@@ -16,9 +16,10 @@ def remove_test_database():
 def test_transcribe_audio_uses_local_model(monkeypatch):
     received: dict[str, object] = {}
 
-    def fake_transcribe(contents: bytes, suffix: str) -> str:
+    def fake_transcribe(contents: bytes, suffix: str, model: str) -> str:
         received["contents"] = contents
         received["suffix"] = suffix
+        received["model"] = model
         return "Texto reconhecido."
 
     monkeypatch.setattr(main, "transcribe_audio_bytes", fake_transcribe)
@@ -34,7 +35,41 @@ def test_transcribe_audio_uses_local_model(monkeypatch):
         "text": "Texto reconhecido.",
         "model": "faster-whisper:test-model",
     }
-    assert received == {"contents": b"audio-content", "suffix": ".wav"}
+    assert received == {
+        "contents": b"audio-content",
+        "suffix": ".wav",
+        "model": "whisper",
+    }
+
+
+def test_transcribe_audio_accepts_nemotron_selection(monkeypatch):
+    received: list[str] = []
+    monkeypatch.setattr(
+        main, "transcribe_audio_bytes",
+        lambda _contents, _suffix, model: received.append(model) or "Texto Nemotron.",
+    )
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/api/transcriptions",
+            files={"audio": ("gravacao.wav", b"audio-content", "audio/wav")},
+            data={"model": "nemotron"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"text": "Texto Nemotron.", "model": main.NEMOTRON_MODEL_ID}
+    assert received == ["nemotron"]
+
+
+def test_transcribe_audio_rejects_unknown_model():
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/api/transcriptions",
+            files={"audio": ("gravacao.wav", b"audio-content", "audio/wav")},
+            data={"model": "unknown"},
+        )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Modelo de transcrição inválido."
 
 
 def test_transcription_is_independent_of_openai_api_key(monkeypatch):
@@ -79,13 +114,17 @@ def test_transcription_rejects_audio_over_25_mb():
 def test_realtime_transcription_processes_pcm_locally(monkeypatch):
     received: list[bytes] = []
 
-    def fake_transcribe(contents: bytes) -> str:
+    def fake_transcribe(contents: bytes, sample_rate: int, model: str) -> str:
         received.append(contents)
+        assert sample_rate == transcription.SAMPLE_RATE
+        assert model == "nemotron"
         return "Texto reconhecido ao vivo."
 
     monkeypatch.setattr(main, "transcribe_pcm16_bytes", fake_transcribe)
     with TestClient(main.app) as client:
-        with client.websocket_connect("/ws/integration-test/transcription") as websocket:
+        with client.websocket_connect(
+            "/ws/integration-test/transcription?model=nemotron"
+        ) as websocket:
             ready = websocket.receive_json()
             websocket.send_json(
                 {"type": "input_audio_buffer.append", "audio": "AQACAAMA"}
@@ -97,6 +136,7 @@ def test_realtime_transcription_processes_pcm_locally(monkeypatch):
             completed = websocket.receive_json()
 
     assert ready["type"] == "session.updated"
+    assert ready["model"] == main.NEMOTRON_MODEL_ID
     assert committed["type"] == "input_audio_buffer.committed"
     assert started["type"] == "transcription.started"
     assert delta == {
@@ -117,12 +157,25 @@ def test_pcm_audio_is_decodable_by_faster_whisper_audio_backend(monkeypatch):
 
     decoded_samples: list[int] = []
 
-    def decode_written_wav(path: str | Path) -> str:
+    def decode_written_wav(path: str | Path, model: str) -> str:
+        assert model == "whisper"
         decoded_samples.extend(decode_audio(str(path), sampling_rate=24_000).tolist())
         return "decoded"
 
-    monkeypatch.setattr(transcription, "transcribe_file", decode_written_wav)
+    monkeypatch.setattr(transcription, "transcribe_live_audio", decode_written_wav)
     result = transcription.transcribe_pcm16_bytes(b"\x00\x00" * 2_400)
 
     assert result == "decoded"
     assert len(decoded_samples) == 2_400
+
+
+def test_nemotron_reports_git_lfs_pointer_weights(monkeypatch, tmp_path):
+    model_path = tmp_path / "nemotron"
+    model_path.mkdir()
+    (model_path / "model.safetensors").write_text(
+        "version https://git-lfs.github.com/spec/v1\n"
+    )
+    monkeypatch.setattr(transcription, "NEMOTRON_MODEL_PATH", model_path)
+
+    with pytest.raises(RuntimeError, match="ponteiros do Git LFS"):
+        transcription._get_nemotron_model()
