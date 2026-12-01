@@ -1,16 +1,10 @@
-from pathlib import Path
+﻿from pathlib import Path
 
 from fastapi.testclient import TestClient
 import pytest
 
 import main
 import transcription
-
-
-@pytest.fixture(autouse=True)
-def remove_test_database():
-    yield
-    Path("test_teleprompter.db").unlink(missing_ok=True)
 
 
 def test_transcribe_audio_uses_local_model(monkeypatch):

@@ -6,22 +6,28 @@ import binascii
 import json
 import logging
 import os
+import re
 import uuid
 from collections import defaultdict
 from contextlib import asynccontextmanager
-from typing import Any
+from datetime import datetime, timedelta, timezone
+from typing import Any, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketState
 
+from alignment import AlignmentTracker, align_transcript
+from speech_metrics import compute_segment_metrics, validate_live_metrics
+from vad import VoiceActivityDetector
 from database import (
     PageRecord,
     SessionRecord,
+    SpeechEventRecord,
     StoryRecord,
     close_database,
     init_database,
@@ -34,31 +40,51 @@ from transcription import (
     SAMPLE_RATE as REALTIME_AUDIO_SAMPLE_RATE,
     TRANSCRIPTION_MODELS,
     preload_model,
+    service as asr_service,
     transcribe_audio_bytes,
     transcribe_pcm16_bytes,
+    transcription_model_label,
 )
+
+_DEFAULT_TRANSCRIBE_PCM16 = transcribe_pcm16_bytes
 
 DEFAULT_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
 SUPPORTED_AUDIO_EXTENSIONS = {".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".wav", ".webm"}
 MAX_REALTIME_AUDIO_CHUNK_BYTES = 48 * 1024
 MAX_REALTIME_AUDIO_BYTES = REALTIME_AUDIO_SAMPLE_RATE * 2 * MAX_PCM_DURATION_SECONDS
+MAX_WS_MESSAGE_BYTES = 2 * 1024 * 1024
+MAX_CONNECTIONS_PER_SESSION = 12
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 logger = logging.getLogger("teleprompter")
+
+
+def model_label(model: str) -> str:
+    """Rótulo visível ao cliente; lê a configuração atual do processo."""
+    if model == "nemotron":
+        return NEMOTRON_MODEL_ID
+    if model == "gemini":
+        return os.getenv("GEMINI_MODEL", "gemini-3.5-transcribe-live").strip() or "gemini-3.5-transcribe-live"
+    if model not in TRANSCRIPTION_MODELS:
+        raise ValueError(f"Modelo de transcrição inválido: {model}.")
+    return f"faster-whisper:{MODEL_NAME}"
+
+
 allowed_origins = [
-    origin.strip()
+    origin.strip().rstrip("/")
     for origin in os.getenv("CORS_ORIGINS", DEFAULT_ORIGINS).split(",")
     if origin.strip()
 ]
 connections: dict[str, set[WebSocket]] = defaultdict(set)
 session_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-active_transcription_sessions: set[str] = set()
+message_cache: dict[str, dict[str, float]] = defaultdict(dict)
+client_sequences: dict[str, dict[str, int]] = defaultdict(dict)
+alignment_trackers: dict[str, AlignmentTracker] = defaultdict(AlignmentTracker)
+latest_speech_metrics: dict[str, dict[str, Any]] = {}
+last_alignment_by_session: dict[str, dict[str, Any]] = {}
+voice_detectors: dict[str, VoiceActivityDetector] = defaultdict(VoiceActivityDetector)
 model_warmup_task: asyncio.Task[None] | None = None
-
-
-def transcription_model_label(model: str) -> str:
-    if model == "whisper":
-        return f"faster-whisper:{MODEL_NAME}"
-    return NEMOTRON_MODEL_ID
+background_tasks: set[asyncio.Task[Any]] = set()
 
 
 class ScriptPage(BaseModel):
@@ -95,10 +121,31 @@ class SessionState(BaseModel):
     editorialStories: list[ScriptStory] = Field(default_factory=list)
     operatorOverride: bool = False
     readingPreferences: dict[str, Any] = Field(default_factory=dict)
+    revision: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def stable_identifiers(self) -> SessionState:
+        """Garante IDs estáveis após reordenação e índices coerentes com o espelho."""
+        story_ids = [story.id for story in self.editorialStories]
+        if len(set(story_ids)) != len(story_ids):
+            raise ValueError("O espelho contém IDs de matérias duplicados.")
+        for story in self.editorialStories:
+            page_ids = [page.id for page in story.pages]
+            if len(set(page_ids)) != len(page_ids):
+                raise ValueError(f"A matéria {story.code} contém IDs de páginas duplicados.")
+        if self.editorialStories:
+            if self.selectedStory >= len(self.editorialStories):
+                raise ValueError("Matéria selecionada fora do espelho.")
+            pages = self.editorialStories[self.selectedStory].pages
+            if pages and self.pageIndex >= len(pages):
+                raise ValueError("Página selecionada fora da matéria.")
+        return self
 
 
 class StateUpdate(BaseModel):
     state: SessionState
+    baseRevision: int | None = Field(default=None, ge=0)
+    force: bool = False
 
 
 class RundownImport(BaseModel):
@@ -116,25 +163,57 @@ class RundownImport(BaseModel):
         return self
 
 
+class ClientMessage(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    type: Literal["ping", "sync", "command", "speech_metrics"]
+    clientId: str | None = Field(default=None, max_length=128)
+    messageId: str | None = Field(default=None, max_length=128)
+    seq: int | None = Field(default=None, ge=0)
+    baseRevision: int | None = Field(default=None, ge=0)
+    force: bool = False
+    state: SessionState | None = None
+    command: str | None = Field(default=None, max_length=64)
+    selectedStory: int | None = None
+    pageIndex: int | None = None
+    metrics: dict[str, Any] | None = None
+
+
+class ResumeRequest(BaseModel):
+    baseRevision: int | None = Field(default=None, ge=0)
+    force: bool = False
+
+
+async def warm_transcription_model() -> None:
+    """Aquecimento opcional; nunca bloqueia a disponibilidade da API."""
+    try:
+        await run_in_threadpool(preload_model)
+    except Exception:
+        logger.exception("Falha ao aquecer o modelo de transcrição.")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global model_warmup_task
     await init_database()
-    model_warmup_task = asyncio.create_task(warm_transcription_model())
+    if os.getenv("ASR_PRELOAD", "0").strip().lower() in {"1", "true", "yes"}:
+        model_warmup_task = asyncio.create_task(warm_transcription_model())
     yield
+    if model_warmup_task is not None and not model_warmup_task.done():
+        model_warmup_task.cancel()
+    for session_id in list(connections):
+        for socket in list(connections[session_id]):
+            try:
+                await asr_service.cancel_stream(session_id)
+            except Exception:  # pragma: no cover - cleanup defensivo
+                pass
+            break
     await close_database()
-
-
-async def warm_transcription_model() -> None:
-    try:
-        await run_in_threadpool(preload_model)
-    except Exception:
-        logger.exception("Falha ao carregar o modelo local de transcrição.")
 
 
 app = FastAPI(
     title="Teleprompter Realtime API",
-    version="2.0.0",
+    version="3.0.0",
     lifespan=lifespan,
 )
 app.add_middleware(
@@ -144,6 +223,58 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+
+
+def validate_session_id(session_id: str) -> str:
+    if not SESSION_ID_RE.fullmatch(session_id):
+        raise HTTPException(status_code=400, detail="Identificador de sessão inválido.")
+    return session_id
+
+
+def origin_allowed(websocket: WebSocket) -> bool:
+    origin = websocket.headers.get("origin")
+    if not origin:
+        return True  # clientes não-browser (testes, scripts) não enviam Origin
+    return origin.rstrip("/") in allowed_origins
+
+
+def websocket_delta_forwarder(websocket: WebSocket, loop: asyncio.AbstractEventLoop):
+    """Encaminha tokens da thread do ASR para o event loop do WebSocket."""
+
+    def forward(delta: str) -> None:
+        async def send() -> None:
+            try:
+                await websocket.send_json({"type": "transcription.partial", "delta": delta})
+            except (RuntimeError, WebSocketDisconnect, OSError):
+                pass
+
+        try:
+            loop.call_soon_threadsafe(lambda: asyncio.create_task(send()))
+        except RuntimeError:
+            pass
+
+    return forward
+
+
+def is_duplicate(session_id: str, message: ClientMessage) -> bool:
+    """Descarta mensagens repetidas e fora de ordem por cliente."""
+    identity = message.messageId
+    client = message.clientId or "anonymous"
+    if message.seq is not None:
+        last = client_sequences[session_id].get(client)
+        if last is not None and message.seq <= last:
+            return True
+        client_sequences[session_id][client] = message.seq
+    if not identity:
+        return False
+    cache = message_cache[session_id]
+    if identity in cache:
+        return True
+    cache[identity] = datetime.now(timezone.utc).timestamp()
+    if len(cache) > 1000:
+        for key in list(cache)[: len(cache) - 1000]:
+            cache.pop(key, None)
+    return False
 
 
 async def read_session(db: AsyncSession, session_id: str) -> dict[str, Any] | None:
@@ -205,6 +336,7 @@ async def read_session(db: AsyncSession, session_id: str) -> dict[str, Any] | No
         "editorialStories": editorial_stories,
         "operatorOverride": record.operator_override,
         "readingPreferences": record.reading_preferences,
+        "revision": record.revision or 0,
     }
 
 
@@ -214,7 +346,7 @@ async def save_session(
     state_data = state.model_dump(exclude_none=True)
     record = await db.get(SessionRecord, session_id)
     if record is None:
-        record = SessionRecord(session_id=session_id)
+        record = SessionRecord(session_id=session_id, revision=0)
         db.add(record)
 
     record.selected_story = state.selectedStory
@@ -225,9 +357,14 @@ async def save_session(
     record.font_size = state.fontSize
     record.operator_override = state.operatorOverride
     record.reading_preferences = state.readingPreferences
+    record.revision = (record.revision or 0) + 1
 
     await db.execute(delete(PageRecord).where(PageRecord.session_id == session_id))
     await db.execute(delete(StoryRecord).where(StoryRecord.session_id == session_id))
+    # PostgreSQL valida a FK composta (session_id, story_id) imediatamente. Sem
+    # relationship() explícita o SQLAlchemy não descobre a ordem sozinho, então
+    # gravamos as matérias e fazemos flush antes de inserir as páginas.
+    stories_payload: list[tuple[int, dict[str, Any]]] = []
     for story_position, story in enumerate(state.editorialStories):
         story_data = story.model_dump()
         pages_data = story_data.pop("pages")
@@ -250,7 +387,14 @@ async def save_session(
                 extra_data=extra_data,
             )
         )
-        for page_position, page in enumerate(pages_data):
+        stories_payload.append((story_position, {**story_data, "pages": pages_data}))
+
+    if stories_payload:
+        await db.flush()
+
+    for story_position, story_data in stories_payload:
+        story_id = story_data["id"]
+        for page_position, page in enumerate(story_data["pages"]):
             page_extra_data = {
                 key: value
                 for key, value in page.items()
@@ -259,7 +403,7 @@ async def save_session(
             db.add(
                 PageRecord(
                     session_id=session_id,
-                    story_id=story.id,
+                    story_id=story_id,
                     story_position=story_position,
                     page_id=page["id"],
                     position=page_position,
@@ -273,6 +417,7 @@ async def save_session(
             )
 
     await db.commit()
+    state_data["revision"] = record.revision
     return state_data
 
 
@@ -291,11 +436,23 @@ async def broadcast(
         connections[session_id].discard(socket)
 
 
+async def publish_speech_metrics(session_id: str, metrics: dict[str, Any]) -> None:
+    latest_speech_metrics[session_id] = metrics
+    await broadcast(
+        session_id,
+        {"type": "speech_metrics", "sessionId": session_id, "metrics": metrics},
+    )
+
+
 def execute_command(state: SessionState, message: dict[str, Any]) -> SessionState:
     command = message.get("command")
     if command == "pause":
         state.paused = True
     elif command == "resume":
+        state.paused = False
+    elif command == "resume_ai":
+        # Confirmação explícita do operador: a IA volta a poder acompanhar a fala.
+        state.operatorOverride = False
         state.paused = False
     elif command == "take_control":
         state.operatorOverride = True
@@ -344,29 +501,144 @@ def execute_command(state: SessionState, message: dict[str, Any]) -> SessionStat
     return state
 
 
+def _background_done(task: asyncio.Task[Any]) -> None:
+    background_tasks.discard(task)
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.error("Tarefa de fundo falhou: %s", error, exc_info=error)
+
+
+def schedule_background(coro: Any) -> asyncio.Task[Any]:
+    """Mantém trabalho de sessão vivo vivo após o cliente desconectar."""
+    task = asyncio.create_task(coro)
+    background_tasks.add(task)
+    task.add_done_callback(_background_done)
+    return task
+
+
+async def apply_speech_alignment(
+    session_id: str,
+    transcript: str,
+    duration_ms: float = 0,
+    pause_ms: float = 0,
+    speech_detected: bool | None = None,
+    started_at: str | None = None,
+    ended_at: str | None = None,
+) -> dict[str, Any] | None:
+    """Compara a fala ao roteiro, persiste o evento e aplica mudanças estáveis.
+
+    O controle manual é soberano: enquanto `operatorOverride` estiver ativo a
+    fala nunca desloca o texto. A IA apenas registra evidências e sugere a
+    retomada, que precisa ser confirmada pelo operador.
+    """
+    if not transcript.strip():
+        return None
+    duration_ms = min(30_000.0, max(0.0, float(duration_ms or 0)))
+    metrics = compute_segment_metrics(
+        transcript,
+        duration_ms,
+        pause_ms,
+        speech_detected=speech_detected,
+        started_at=started_at,
+        ended_at=ended_at,
+    )
+    async with session_locks[session_id]:
+        async with session_factory() as db:
+            current = await read_session(db, session_id)
+            if current is None or not current["editorialStories"]:
+                return None
+            story_index = min(current["selectedStory"], len(current["editorialStories"]) - 1)
+            pages = current["editorialStories"][story_index]["pages"]
+            page_index = min(current["pageIndex"], len(pages) - 1) if pages else 0
+            words = align_transcript(
+                current["editorialStories"],
+                story_index,
+                page_index,
+                int(len(pages[page_index]["text"].split()) * current["scrollPosition"]) if pages else 0,
+                transcript,
+            )
+            tracker = alignment_trackers[session_id]
+            tracker.feed(words)
+            manual_hold = bool(current.get("operatorOverride"))
+            should_apply = tracker.should_apply(words) and not manual_hold
+            if should_apply and words.intent in {"page_change", "story_change", "resumption"}:
+                current["selectedStory"] = words.story_index
+                current["pageIndex"] = words.page_index
+                current["scrollPosition"] = min(1.0, words.cursor_word / max(1, words.total_words))
+                # Movimento feito pela própria IA não caracteriza tomada manual.
+                current["operatorOverride"] = False
+            elif should_apply and words.intent in {"continuation", "omission", "repetition"}:
+                current["scrollPosition"] = min(1.0, words.cursor_word / max(1, words.total_words))
+            db.add(
+                SpeechEventRecord(
+                    session_id=session_id,
+                    intent=words.intent,
+                    confidence=words.confidence,
+                    transcript=transcript[:4000],
+                    message=words.message,
+                    story_id=current["editorialStories"][words.story_index]["id"],
+                    page_id=current["editorialStories"][words.story_index]["pages"][words.page_index]["id"],
+                    metrics=metrics.as_dict(),
+                )
+            )
+            saved_state: dict[str, Any] | None = None
+            if manual_hold:
+                # Somente o evento é persistido; o estado operacional permanece intacto.
+                await db.commit()
+            else:
+                saved_state = await save_session(db, session_id, SessionState.model_validate(current))
+    event = words.as_dict()
+    event["transcript"] = transcript[:1800]
+    event["applied"] = should_apply
+    event["manualHold"] = manual_hold
+    event["metrics"] = metrics.as_dict()
+    last_alignment_by_session[session_id] = event
+    await broadcast(session_id, {"type": "alignment", "sessionId": session_id, "alignment": event})
+    await publish_speech_metrics(session_id, metrics.as_dict())
+    if saved_state is not None:
+        await broadcast(session_id, {"type": "state", "sessionId": session_id, "state": saved_state, "source": "speech"})
+    return event
+
+
 @app.get("/")
 async def root() -> dict[str, str]:
-    return {
-        "service": "Teleprompter Realtime API",
-        "docs": "/docs",
-        "health": "/api/health",
-    }
+    return {"service": "Teleprompter Realtime API", "docs": "/docs", "health": "/api/health"}
 
 
 @app.get("/api/health")
-async def health() -> dict[str, str]:
-    async with session_factory() as db:
-        await db.execute(select(1))
-    return {"status": "ok", "service": "teleprompter-realtime"}
+async def health() -> dict[str, Any]:
+    database_status = "ok"
+    try:
+        async with session_factory() as db:
+            await db.execute(select(1))
+    except Exception as error:
+        database_status = f"error: {type(error).__name__}"
+        logger.exception("Falha no health check do banco")
+    status = asr_service.status()
+    return {
+        "status": "ok" if database_status == "ok" else "degraded",
+        "service": "teleprompter-realtime",
+        "database": database_status,
+        "asr": {"engine": status.name, "state": status.state, "available": status.available},
+    }
+
+
+@app.get("/api/asr/status")
+async def asr_status() -> dict[str, Any]:
+    """Estado detalhado das engines, sem carregar modelos e sem expor segredos."""
+    return asr_service.describe()
 
 
 @app.post("/api/transcriptions")
 async def transcribe_audio(
     audio: UploadFile = File(...), model: str = Form("whisper")
 ) -> dict[str, str]:
-    if model not in TRANSCRIPTION_MODELS:
+    try:
+        model = asr_service.resolve_model(model)
+    except ValueError:
         raise HTTPException(status_code=400, detail="Modelo de transcrição inválido.")
-
     filename = audio.filename or ""
     extension = os.path.splitext(filename)[1].lower()
     if extension not in SUPPORTED_AUDIO_EXTENSIONS:
@@ -382,123 +654,106 @@ async def transcribe_audio(
         raise HTTPException(status_code=413, detail="O arquivo de áudio excede o limite de 25 MB.")
 
     try:
-        text = await run_in_threadpool(
-            transcribe_audio_bytes, contents, extension, model
-        )
+        text = await run_in_threadpool(transcribe_audio_bytes, contents, extension, model)
     except Exception as error:
         logger.exception("Falha na transcrição do arquivo %s", filename)
         raise HTTPException(
             status_code=503,
-            detail=f"O modelo local de transcrição não conseguiu processar o áudio: {error}",
-        ) from None
+            detail="O modelo local de transcrição não conseguiu processar o áudio.",
+        ) from error
 
-    return {"text": text, "model": transcription_model_label(model)}
+    return {"text": text, "model": model_label(model)}
 
 
 @app.websocket("/ws/{session_id}/transcription")
 async def realtime_transcription_endpoint(
     websocket: WebSocket, session_id: str, model: str = "whisper"
 ) -> None:
-    origin = websocket.headers.get("origin")
-    if origin and origin not in allowed_origins:
-        await websocket.close(code=1008, reason="Origem não permitida.")
+    if not SESSION_ID_RE.fullmatch(session_id) or not origin_allowed(websocket):
+        await websocket.close(code=1008, reason="Origem ou sessão não permitida.")
         return
     await websocket.accept()
-    if model not in TRANSCRIPTION_MODELS:
-        await websocket.send_json(
-            {"type": "error", "message": "Modelo de transcrição inválido."}
-        )
+    try:
+        model = asr_service.resolve_model(model)
+    except ValueError:
+        await websocket.send_json({"type": "error", "message": "Modelo de transcrição inválido."})
         await websocket.close(code=1008, reason="Modelo de transcrição inválido.")
         return
-    if session_id in active_transcription_sessions:
-        await websocket.send_json(
-            {"type": "error", "message": "Já existe um acompanhamento de áudio nesta sessão."}
+    # Injeção de transcrição (testes/integrações) usa o caminho em lotes, sem carregar pesos.
+    buffered_transcription = (
+        model == "whisper" or transcribe_pcm16_bytes is not _DEFAULT_TRANSCRIBE_PCM16
+    )
+    event_loop = asyncio.get_running_loop()
+    delta_handler = websocket_delta_forwarder(websocket, event_loop)
+    try:
+        await asr_service.start_stream(
+            session_id,
+            delta_handler,
+            model=model,
+            open_model_stream=not buffered_transcription,
         )
+    except ValueError:
+        await websocket.send_json({"type": "error", "message": "Já existe um acompanhamento de áudio nesta sessão."})
         await websocket.close(code=1008, reason="Sessão de áudio já ativa.")
         return
+    except Exception as error:
+        logger.exception("Falha ao iniciar streaming de ASR na sessão %s", session_id)
+        await websocket.send_json(
+            {"type": "error", "message": f"Não foi possível iniciar o reconhecimento de voz: {error}"[:500]}
+        )
+        await websocket.close(code=1011, reason="ASR indisponível.")
+        return
 
-    active_transcription_sessions.add(session_id)
     audio_buffer = bytearray()
-    transcription_tasks: set[asyncio.Task[None]] = set()
-    websocket_send_lock = asyncio.Lock()
+    status = asr_service.status_for(model)
     try:
         await websocket.send_json(
             {
                 "type": "session.updated",
-                "model": transcription_model_label(model),
+                "model": model_label(model),
                 "sample_rate": REALTIME_AUDIO_SAMPLE_RATE,
+                "engine": status.name,
+                "supportsTokenStreaming": status.supports_token_streaming,
+                "chunkMs": status.chunk_ms,
             }
         )
-
-        async def send_event(message: dict[str, Any]) -> None:
-            async with websocket_send_lock:
-                if websocket.client_state == WebSocketState.CONNECTED:
-                    await websocket.send_json(message)
-
-        async def process_transcription(item_id: str, audio_bytes: bytes) -> None:
-            await send_event(
-                {"type": "input_audio_buffer.committed", "item_id": item_id}
-            )
-            await send_event(
-                {
-                    "type": "transcription.started",
-                    "item_id": item_id,
-                    "message": "Transcrevendo localmente; aguarde o resultado deste trecho.",
-                }
-            )
-            try:
-                transcript = await run_in_threadpool(
-                    transcribe_pcm16_bytes, audio_bytes, REALTIME_AUDIO_SAMPLE_RATE, model
-                )
-            except Exception as error:
-                logger.exception("Falha na transcrição ao vivo da sessão %s", session_id)
-                await send_event(
-                    {
-                        "type": "error",
-                        "message": f"Não foi possível transcrever este trecho: {error}",
-                    }
-                )
-                return
-            if transcript:
-                await send_event(
-                    {
-                        "type": "conversation.item.input_audio_transcription.delta",
-                        "item_id": item_id,
-                        "delta": transcript,
-                    }
-                )
-            await send_event(
-                {
-                    "type": "conversation.item.input_audio_transcription.completed",
-                    "item_id": item_id,
-                    "transcript": transcript,
-                }
-            )
-
         while True:
             raw_message = await websocket.receive_text()
+            if len(raw_message) > MAX_WS_MESSAGE_BYTES:
+                await websocket.send_json({"type": "error", "message": "Mensagem de áudio muito grande."})
+                continue
             try:
                 message = json.loads(raw_message)
             except json.JSONDecodeError:
-                await websocket.send_json(
-                    {"type": "error", "message": "Mensagem de áudio inválida."}
-                )
+                await websocket.send_json({"type": "error", "message": "Mensagem de áudio inválida."})
                 continue
 
             message_type = message.get("type") if isinstance(message, dict) else None
+            if message_type == "speech_metrics":
+                try:
+                    metrics = validate_live_metrics(message.get("metrics"))
+                except ValueError as error:
+                    await websocket.send_json({"type": "error", "message": str(error)})
+                    continue
+                await publish_speech_metrics(
+                    session_id,
+                    {
+                        **metrics,
+                        "source": "operator",
+                        "updatedAt": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+                continue
+
             if message_type == "input_audio_buffer.append":
                 encoded_audio = message.get("audio")
                 if not isinstance(encoded_audio, str):
-                    await websocket.send_json(
-                        {"type": "error", "message": "Bloco de áudio inválido."}
-                    )
+                    await websocket.send_json({"type": "error", "message": "Bloco de áudio inválido."})
                     continue
                 try:
                     audio_bytes = base64.b64decode(encoded_audio, validate=True)
                 except (binascii.Error, ValueError):
-                    await websocket.send_json(
-                        {"type": "error", "message": "Bloco de áudio inválido."}
-                    )
+                    await websocket.send_json({"type": "error", "message": "Bloco de áudio inválido."})
                     continue
                 if (
                     not audio_bytes
@@ -506,17 +761,19 @@ async def realtime_transcription_endpoint(
                     or len(audio_buffer) + len(audio_bytes) > MAX_REALTIME_AUDIO_BYTES
                     or len(audio_bytes) % 2
                 ):
-                    await websocket.send_json(
-                        {"type": "error", "message": "Tamanho do bloco de áudio inválido."}
-                    )
+                    await websocket.send_json({"type": "error", "message": "Tamanho do bloco de áudio inválido."})
+                    continue
+                try:
+                    await asr_service.append_audio(session_id, audio_bytes, REALTIME_AUDIO_SAMPLE_RATE)
+                except Exception:
+                    await websocket.send_json({"type": "error", "message": "Falha ao processar o bloco de áudio."})
                     continue
                 audio_buffer.extend(audio_bytes)
+                voice_detectors[session_id].feed(audio_bytes)
                 continue
 
             if message_type != "input_audio_buffer.commit":
-                await websocket.send_json(
-                    {"type": "error", "message": "Evento de transcrição não permitido."}
-                )
+                await websocket.send_json({"type": "error", "message": "Evento de transcrição não permitido."})
                 continue
 
             audio_bytes = bytes(audio_buffer)
@@ -524,20 +781,80 @@ async def realtime_transcription_endpoint(
             if not audio_bytes:
                 continue
 
+            duration_ms = len(audio_bytes) / 2 / REALTIME_AUDIO_SAMPLE_RATE * 1000.0
+            speech_detected, pause_ms = voice_detectors[session_id].commit()
+            ended_at = datetime.now(timezone.utc)
+            started_at = ended_at - timedelta(milliseconds=duration_ms)
+
             item_id = uuid.uuid4().hex
-            task = asyncio.create_task(process_transcription(item_id, audio_bytes))
-            transcription_tasks.add(task)
-            task.add_done_callback(transcription_tasks.discard)
+            await websocket.send_json({"type": "input_audio_buffer.committed", "item_id": item_id})
+            await websocket.send_json(
+                {
+                    "type": "transcription.started",
+                    "item_id": item_id,
+                    "message": "Transcrevendo localmente; o primeiro trecho pode demorar enquanto o modelo inicia.",
+                }
+            )
+            try:
+                if model == "nemotron" and not buffered_transcription:
+                    transcript = await asr_service.finalize_stream(session_id)
+                    await asr_service.start_stream(session_id, delta_handler, model="nemotron")
+                else:
+                    try:
+                        transcript = await run_in_threadpool(
+                            transcribe_pcm16_bytes, audio_bytes, REALTIME_AUDIO_SAMPLE_RATE, model
+                        )
+                    finally:
+                        # Mantém o stream ativo para aceitar o próximo trecho.
+                        await asr_service.cancel_stream(session_id, keep_buffer=True)
+            except Exception:
+                logger.exception("Falha na transcrição ao vivo da sessão %s", session_id)
+                await websocket.send_json({"type": "error", "message": "Não foi possível transcrever este trecho de áudio."})
+                break
+            if transcript:
+                await websocket.send_json(
+                    {
+                        "type": "conversation.item.input_audio_transcription.delta",
+                        "item_id": item_id,
+                        "delta": transcript,
+                    }
+                )
+            latest_speech_metrics[session_id] = compute_segment_metrics(
+                transcript,
+                duration_ms,
+                pause_ms,
+                speech_detected=speech_detected,
+                started_at=started_at.isoformat(),
+                ended_at=ended_at.isoformat(),
+            ).as_dict()
+            await websocket.send_json(
+                {
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": item_id,
+                    "transcript": transcript,
+                }
+            )
+            # Não aguardar: se o apresentador fechar o microfone, o evento de fala
+            # já capturado ainda precisa ser persistido e transmitido ao operador.
+            schedule_background(
+                apply_speech_alignment(
+                    session_id,
+                    transcript,
+                    duration_ms=duration_ms,
+                    pause_ms=pause_ms,
+                    speech_detected=speech_detected,
+                    started_at=started_at.isoformat(),
+                    ended_at=ended_at.isoformat(),
+                )
+            )
     except WebSocketDisconnect:
         pass
     except Exception:
         logger.exception("Falha no WebSocket de transcrição da sessão %s", session_id)
         if websocket.client_state == WebSocketState.CONNECTED:
-            await websocket.send_json(
-                {"type": "error", "message": "Falha no serviço local de transcrição."}
-            )
+            await websocket.send_json({"type": "error", "message": "Falha no serviço local de transcrição."})
     finally:
-        active_transcription_sessions.discard(session_id)
+        await asr_service.cancel_stream(session_id)
         if websocket.client_state == WebSocketState.CONNECTED:
             try:
                 await websocket.close()
@@ -547,15 +864,151 @@ async def realtime_transcription_endpoint(
 
 @app.get("/api/sessions/{session_id}/state")
 async def get_session_state(session_id: str) -> dict[str, Any]:
+    validate_session_id(session_id)
     async with session_factory() as db:
         state = await read_session(db, session_id)
     return {"sessionId": session_id, "state": state}
 
 
-@app.post("/api/sessions/{session_id}/state")
-async def update_session_state(session_id: str, update: StateUpdate) -> dict[str, Any]:
+@app.get("/api/sessions/{session_id}/speech")
+async def get_speech_status(session_id: str) -> dict[str, Any]:
+    validate_session_id(session_id)
+    return {
+        "sessionId": session_id,
+        "metrics": latest_speech_metrics.get(session_id),
+        "suggestion": last_alignment_by_session.get(session_id),
+    }
+
+
+@app.post("/api/sessions/{session_id}/resume-ai")
+async def confirm_ai_resume(session_id: str, request: ResumeRequest) -> dict[str, Any]:
+    """Confirma explicitamente a volta do acompanhamento automático pela IA."""
+    validate_session_id(session_id)
     async with session_locks[session_id]:
         async with session_factory() as db:
+            current = await read_session(db, session_id)
+            if current is None:
+                raise HTTPException(status_code=404, detail="Sessão não encontrada.")
+            current_revision = current["revision"] if current else 0
+            if (
+                request.baseRevision is not None
+                and request.baseRevision < current_revision
+                and not request.force
+            ):
+                return {"ok": False, "conflict": True, "state": current}
+            current["operatorOverride"] = False
+            current["paused"] = False
+            saved = await save_session(db, session_id, SessionState.model_validate(current))
+        alignment_trackers[session_id].reset()
+        latest_speech_metrics.pop(session_id, None)
+        await broadcast(
+            session_id,
+            {
+                "type": "command",
+                "sessionId": session_id,
+                "command": "resume_ai",
+                "state": saved,
+                "source": "operator-confirmation",
+                "revision": saved["revision"],
+            },
+        )
+    return {"ok": True, "sessionId": session_id, "state": saved}
+
+
+@app.get("/api/sessions/{session_id}/history")
+async def get_session_history(
+    session_id: str, limit: int = 1000, offset: int = 0
+) -> dict[str, Any]:
+    """Histórico paginado de eventos de fala para auditoria e DR."""
+    validate_session_id(session_id)
+    limit = max(1, min(5000, limit))
+    offset = max(0, offset)
+    async with session_factory() as db:
+        total = int(
+            (
+                await db.execute(
+                    select(func.count())
+                    .select_from(SpeechEventRecord)
+                    .where(SpeechEventRecord.session_id == session_id)
+                )
+            ).scalar_one()
+        )
+        records = (
+            await db.execute(
+                select(SpeechEventRecord)
+                .where(SpeechEventRecord.session_id == session_id)
+                .order_by(SpeechEventRecord.created_at.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+        ).scalars().all()
+    return {
+        "sessionId": session_id,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "events": [
+            {
+                "id": record.id,
+                "intent": record.intent,
+                "confidence": record.confidence,
+                "transcript": record.transcript,
+                "message": record.message,
+                "storyId": record.story_id,
+                "pageId": record.page_id,
+                "metrics": record.metrics or {},
+                "createdAt": record.created_at.isoformat() if record.created_at else None,
+            }
+            for record in records
+        ],
+    }
+
+
+@app.get("/api/sessions/{session_id}/events")
+async def get_speech_events(session_id: str, limit: int = 50) -> dict[str, Any]:
+    validate_session_id(session_id)
+    limit = max(1, min(200, limit))
+    async with session_factory() as db:
+        records = (
+            await db.execute(
+                select(SpeechEventRecord)
+                .where(SpeechEventRecord.session_id == session_id)
+                .order_by(SpeechEventRecord.created_at.desc())
+                .limit(limit)
+            )
+        ).scalars().all()
+    return {
+        "sessionId": session_id,
+        "events": [
+            {
+                "id": record.id,
+                "intent": record.intent,
+                "confidence": record.confidence,
+                "transcript": record.transcript,
+                "message": record.message,
+                "storyId": record.story_id,
+                "pageId": record.page_id,
+                "metrics": record.metrics or {},
+                "createdAt": record.created_at.isoformat() if record.created_at else None,
+            }
+            for record in records
+        ],
+    }
+
+
+@app.post("/api/sessions/{session_id}/state")
+async def update_session_state(session_id: str, update: StateUpdate) -> dict[str, Any]:
+    validate_session_id(session_id)
+    async with session_locks[session_id]:
+        async with session_factory() as db:
+            current = await read_session(db, session_id)
+            current_revision = current["revision"] if current else 0
+            if (
+                update.baseRevision is not None
+                and update.baseRevision < current_revision
+                and not update.force
+            ):
+                return {"ok": False, "conflict": True, "state": current}
             state = await save_session(db, session_id, update.state)
         await broadcast(
             session_id,
@@ -566,14 +1019,13 @@ async def update_session_state(session_id: str, update: StateUpdate) -> dict[str
 
 @app.post("/api/sessions/{session_id}/rundown")
 async def import_rundown(session_id: str, rundown: RundownImport) -> dict[str, Any]:
+    validate_session_id(session_id)
     async with session_locks[session_id]:
         async with session_factory() as db:
             current_data = await read_session(db, session_id)
             if current_data is None:
                 current_data = SessionState().model_dump()
-            current_data["editorialStories"] = [
-                story.model_dump() for story in rundown.stories
-            ]
+            current_data["editorialStories"] = [story.model_dump() for story in rundown.stories]
             current_data["selectedStory"] = 0
             current_data["pageIndex"] = 0
             current_data["paused"] = True
@@ -582,13 +1034,9 @@ async def import_rundown(session_id: str, rundown: RundownImport) -> dict[str, A
             saved_state = await save_session(db, session_id, state)
         await broadcast(
             session_id,
-            {
-                "type": "state",
-                "sessionId": session_id,
-                "state": saved_state,
-                "source": "rundown-import",
-            },
+            {"type": "state", "sessionId": session_id, "state": saved_state, "source": "rundown-import"},
         )
+    alignment_trackers.pop(session_id, None)
     return {
         "ok": True,
         "sessionId": session_id,
@@ -600,6 +1048,12 @@ async def import_rundown(session_id: str, rundown: RundownImport) -> dict[str, A
 
 @app.websocket("/ws/{session_id}")
 async def websocket_endpoint(websocket: WebSocket, session_id: str) -> None:
+    if not SESSION_ID_RE.fullmatch(session_id) or not origin_allowed(websocket):
+        await websocket.close(code=1008, reason="Origem ou sessão não permitida.")
+        return
+    if len(connections[session_id]) >= MAX_CONNECTIONS_PER_SESSION:
+        await websocket.close(code=1008, reason="Sessão com número máximo de clientes.")
+        return
     await websocket.accept()
     try:
         async with session_factory() as db:
@@ -614,55 +1068,81 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str) -> None:
             }
         )
         while True:
-            message = await websocket.receive_json()
-            if not isinstance(message, dict):
-                await websocket.send_json(
-                    {"type": "error", "message": "A mensagem precisa ser um objeto."}
-                )
+            raw_message = await websocket.receive_text()
+            if len(raw_message) > MAX_WS_MESSAGE_BYTES:
+                await websocket.send_json({"type": "error", "message": "Mensagem muito grande."})
                 continue
-            kind = message.get("type")
-            if kind == "ping":
+            try:
+                payload = json.loads(raw_message)
+                message = ClientMessage.model_validate(payload)
+            except (json.JSONDecodeError, ValidationError) as error:
+                await websocket.send_json({"type": "error", "message": f"Mensagem inválida: {error}"})
+                continue
+            if message.type == "ping":
                 await websocket.send_json({"type": "pong"})
                 continue
-            if kind not in {"sync", "command"}:
-                await websocket.send_json(
-                    {"type": "error", "message": "Tipo de mensagem não reconhecido."}
-                )
+            if is_duplicate(session_id, message):
+                current = {"revision": 0}
+                async with session_factory() as db:
+                    current = await read_session(db, session_id)
+                await websocket.send_json({"type": "state", "sessionId": session_id, "state": current, "duplicate": True})
                 continue
             try:
                 async with session_locks[session_id]:
                     async with session_factory() as db:
-                        if kind == "sync":
-                            state = SessionState.model_validate(message.get("state"))
+                        current = await read_session(db, session_id)
+                        current_revision = current["revision"] if current else 0
+                        if (
+                            message.baseRevision is not None
+                            and message.baseRevision < current_revision
+                            and not message.force
+                        ):
+                            await websocket.send_json(
+                                {
+                                    "type": "conflict",
+                                    "sessionId": session_id,
+                                    "state": current,
+                                    "message": "Estado local desatualizado; sincronize antes de editar.",
+                                }
+                            )
+                            continue
+                        if message.type == "sync":
+                            if message.state is None:
+                                raise ValueError("Mensagem sync sem estado.")
+                            state = message.state
                         else:
-                            raw_state = message.get("state")
+                            raw_state = message.state
                             if raw_state is None:
-                                raw_state = await read_session(db, session_id)
-                            state = SessionState.model_validate(raw_state or {})
-                            state = execute_command(state, message)
+                                raw_state = current or {}
+                            state = SessionState.model_validate(raw_state)
+                            state = execute_command(state, message.model_dump(exclude_none=True))
+                            if message.command == "resume_ai":
+                                alignment_trackers[session_id].reset()
+                                latest_speech_metrics.pop(session_id, None)
                         saved_state = await save_session(db, session_id, state)
                     outgoing = {
-                        "type": "state" if kind == "sync" else "command",
+                        "type": "state" if message.type == "sync" else "command",
                         "sessionId": session_id,
                         "state": saved_state,
-                        "source": message.get("clientId"),
+                        "source": message.clientId,
+                        "revision": saved_state["revision"],
                     }
-                    if kind == "command":
-                        outgoing["command"] = message.get("command")
+                    if message.type == "command":
+                        outgoing["command"] = message.command
                     await broadcast(
                         session_id,
                         outgoing,
-                        exclude=websocket if kind == "sync" else None,
+                        exclude=websocket if message.type == "sync" else None,
                     )
+                    if message.type == "sync":
+                        await websocket.send_json(
+                            {"type": "ack", "sessionId": session_id, "revision": saved_state["revision"], "messageId": message.messageId}
+                        )
             except (ValidationError, ValueError) as exc:
-                await websocket.send_json(
-                    {"type": "error", "message": f"Estado ou comando inválido: {exc}"}
-                )
+                await websocket.send_json({"type": "error", "message": f"Estado ou comando inválido: {exc}"})
             except Exception:
                 logger.exception("Falha ao processar mensagem WebSocket da sessão %s", session_id)
-                await websocket.send_json(
-                    {"type": "error", "message": "Falha ao processar ou persistir a mensagem."}
-                )
+                await websocket.send_json({"type": "error", "message": "Falha ao processar ou persistir a mensagem."})
     except WebSocketDisconnect:
         pass
     except Exception:

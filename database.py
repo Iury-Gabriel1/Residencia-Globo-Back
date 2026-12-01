@@ -4,8 +4,12 @@ import os
 from typing import Any
 
 from dotenv import load_dotenv
+from datetime import datetime, timezone
+
 from sqlalchemy import (
     Boolean,
+    DateTime,
+    Float,
     ForeignKey,
     ForeignKeyConstraint,
     Integer,
@@ -16,6 +20,8 @@ from sqlalchemy import (
     inspect,
     text,
 )
+from sqlalchemy import event
+from sqlalchemy.pool import NullPool
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -36,7 +42,28 @@ def normalize_database_url(url: str) -> str:
 DATABASE_URL = normalize_database_url(
     os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./teleprompter.db")
 )
-engine = create_async_engine(DATABASE_URL, pool_pre_ping=True)
+# SQLite/aiosqlite cria uma thread por conexão; reaproveitar conexões de um
+# event loop encerrado (comum em TestClient) prende consultas. Cada sessão curta
+# abre e fecha a sua própria conexão. Postgres mantém o pool padrão.
+ENGINE_OPTIONS: dict[str, object] = {"pool_pre_ping": True}
+if DATABASE_URL.startswith("sqlite"):
+    ENGINE_OPTIONS["poolclass"] = NullPool
+    ENGINE_OPTIONS["connect_args"] = {"timeout": 5}
+if os.getenv("SQLALCHEMY_ECHO", "").lower() in {"1", "true", "yes"}:
+    ENGINE_OPTIONS["echo"] = True
+
+engine = create_async_engine(DATABASE_URL, **ENGINE_OPTIONS)
+if DATABASE_URL.startswith("sqlite"):
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
+        # SQLite não valida FKs por padrão; habilitar garante paridade com o
+        # Postgres e evita que erros de ordem de INSERT passem nos testes.
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+
 session_factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
 
 
@@ -56,6 +83,24 @@ class SessionRecord(Base):
     font_size: Mapped[int] = mapped_column(Integer, default=36)
     operator_override: Mapped[bool] = mapped_column(Boolean, default=False)
     reading_preferences: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    revision: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class SpeechEventRecord(Base):
+    """Eventos reais de acompanhamento da fala (sem dados demonstrativos)."""
+
+    __tablename__ = "teleprompter_speech_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[str] = mapped_column(String(128), index=True)
+    intent: Mapped[str] = mapped_column(String(32))
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    transcript: Mapped[str] = mapped_column(Text, default="")
+    message: Mapped[str] = mapped_column(Text, default="")
+    story_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    page_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
 class StoryRecord(Base):
@@ -116,6 +161,30 @@ async def init_database() -> None:
                 text(
                     "ALTER TABLE teleprompter_sessions "
                     "ADD COLUMN scroll_position FLOAT NOT NULL DEFAULT 0"
+                )
+            )
+        if "revision" not in columns:
+            # Postgres aceita IF NOT EXISTS; SQLite não. A checagem acima já garante idempotência.
+            await connection.execute(
+                text(
+                    "ALTER TABLE teleprompter_sessions "
+                    "ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+        speech_columns = await connection.run_sync(
+            lambda sync_connection: {
+                column["name"]
+                for column in inspect(sync_connection).get_columns(
+                    SpeechEventRecord.__tablename__
+                )
+            }
+        )
+        if "metrics" not in speech_columns:
+            # Migração aditiva: eventos antigos passam a ter métricas vazias.
+            await connection.execute(
+                text(
+                    "ALTER TABLE teleprompter_speech_events "
+                    "ADD COLUMN metrics JSON DEFAULT '{}'"
                 )
             )
 
