@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import array
 import logging
 import os
+import sys
 import threading
 
 from google import genai
@@ -63,7 +65,16 @@ class GeminiEngine(TranscriptionEngine):
         assert self._client is not None
 
         pcm16k = prepare_for_engine(samples, sample_rate, 16_000)
-        audio_bytes = (pcm16k.clip(-1.0, 1.0) * 32767).round().astype("<i2").tobytes()
+        pcm16 = array.array(
+            "h",
+            (
+                max(-32768, min(32767, round(max(-1.0, min(1.0, sample)) * 32767)))
+                for sample in pcm16k
+            ),
+        )
+        if sys.byteorder != "little":
+            pcm16.byteswap()
+        audio_bytes = pcm16.tobytes()
         if not audio_bytes:
             return ""
 
