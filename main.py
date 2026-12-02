@@ -627,6 +627,21 @@ async def apply_speech_alignment(
             tracker.feed(words)
             manual_hold = bool(current.get("operatorOverride"))
             should_apply = tracker.should_apply(words) and not manual_hold
+            target_story = current["editorialStories"][words.story_index]
+            target_pages = target_story["pages"]
+            target_page = target_pages[min(words.page_index, len(target_pages) - 1)] if target_pages else None
+            original_text = " ".join(filter(None, [
+                target_story.get("headline", ""),
+                target_page.get("title", "") if target_page else "",
+                target_page.get("text", "") if target_page else "",
+                target_page.get("secondary", "") if target_page else "",
+            ]))
+            persisted_metrics = {
+                **metrics.as_dict(),
+                "originalText": original_text,
+                "spokenText": transcript,
+                "status": "saved",
+            }
             if should_apply and words.intent in {"page_change", "story_change", "resumption"}:
                 current["selectedStory"] = words.story_index
                 current["pageIndex"] = words.page_index
@@ -645,7 +660,7 @@ async def apply_speech_alignment(
                     confidence=words.confidence,
                     transcript=transcript,
                     message=words.message,
-                    metrics=metrics.as_dict(),
+                    metrics=persisted_metrics,
                 )
             saved_state: dict[str, Any] | None = None
             if manual_hold:
@@ -657,7 +672,9 @@ async def apply_speech_alignment(
     event["transcript"] = transcript[:1800]
     event["applied"] = should_apply
     event["manualHold"] = manual_hold
-    event["metrics"] = metrics.as_dict()
+    event["originalText"] = original_text
+    event["spokenText"] = transcript[:1800]
+    event["metrics"] = persisted_metrics
     last_alignment_by_session[session_id] = event
     await broadcast(session_id, {"type": "alignment", "sessionId": session_id, "alignment": event})
     await publish_speech_metrics(session_id, metrics.as_dict())
@@ -1051,6 +1068,9 @@ async def get_session_history(
                 "message": record.message,
                 "storyId": record.story_id,
                 "pageId": record.page_id,
+                "originalText": (record.metrics or {}).get("originalText", ""),
+                "spokenText": (record.metrics or {}).get("spokenText", record.transcript),
+                "status": (record.metrics or {}).get("status", "saved"),
                 "metrics": record.metrics or {},
                 "createdAt": record.created_at.isoformat() if record.created_at else None,
             }
@@ -1083,6 +1103,9 @@ async def get_speech_events(session_id: str, limit: int = 50) -> dict[str, Any]:
                 "message": record.message,
                 "storyId": record.story_id,
                 "pageId": record.page_id,
+                "originalText": (record.metrics or {}).get("originalText", ""),
+                "spokenText": (record.metrics or {}).get("spokenText", record.transcript),
+                "status": (record.metrics or {}).get("status", "saved"),
                 "metrics": record.metrics or {},
                 "createdAt": record.created_at.isoformat() if record.created_at else None,
             }
