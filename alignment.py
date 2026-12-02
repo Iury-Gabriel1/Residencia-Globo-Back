@@ -71,7 +71,7 @@ def align_transcript(
     transcript: str,
 ) -> AlignmentResult:
     """Heurística de alinhamento com pontuação de confiança (não é uma certeza)."""
-    spoken = normalize_words(transcript)[-14:]
+    spoken = normalize_words(transcript)[-24:]
     if len(spoken) < 4:
         return AlignmentResult("waiting", 0.0, current_story, current_page, cursor_word, 0, "", "Aguardando mais palavras reconhecidas.")
 
@@ -87,8 +87,41 @@ def align_transcript(
     score, story_index, page_index, end, total, _ = best
     next_expected = "" if end >= total else " ".join(page_words(stories[story_index], stories[story_index]["pages"][page_index])[end : end + 8])
 
+    script_words = page_words(stories[story_index], stories[story_index]["pages"][page_index])
+    matcher = difflib.SequenceMatcher(None, script_words, spoken, autojunk=False)
+    inserted = [
+        spoken[index[3]:index[4]]
+        for index in matcher.get_opcodes()
+        if index[0] in {"insert", "replace"}
+    ]
+    inserted_words = [word for chunk in inserted for word in chunk]
+    script_match = matcher.ratio()
+
     if score < _MIN_CONFIDENCE:
-        return AlignmentResult("improvisation", score, current_story, current_page, cursor_word, total, "", "Fala sem correspondência forte com os roteiros carregados.")
+        return AlignmentResult(
+            "waiting",
+            score,
+            current_story,
+            current_page,
+            cursor_word,
+            total,
+            "",
+            "Transcrição ainda insuficiente para caracterizar uma improvisação.",
+        )
+
+    if len(inserted_words) >= 4 and script_match >= 0.45:
+        additional_text = " ".join(inserted_words)
+        confidence = min(0.95, 0.62 + 0.04 * len(inserted_words) + max(0.0, script_match - 0.45) * 0.35)
+        return AlignmentResult(
+            "improvisation",
+            confidence,
+            current_story,
+            current_page,
+            cursor_word,
+            total,
+            additional_text,
+            "Trecho adicional reconhecido sem correspondência forte no roteiro.",
+        )
 
     headline = stories[story_index].get("headline", "")
     label = stories[story_index]["pages"][page_index].get("label", "")
@@ -100,6 +133,17 @@ def align_transcript(
         return AlignmentResult("page_change", score, story_index, page_index, end, total, next_expected, f"Possível mudança de página: {label}.")
     if end < cursor_word - 2:
         return AlignmentResult("repetition", score, story_index, page_index, cursor_word, total, next_expected, "Possível repetição de trecho já lido.")
+    if script_match >= 0.72 and len(inserted_words) < 4:
+        return AlignmentResult(
+            "continuation",
+            score,
+            story_index,
+            page_index,
+            end,
+            total,
+            next_expected,
+            "Leitura compatível com variação natural de palavras.",
+        )
     skipped = end - cursor_word
     if skipped >= 8:
         return AlignmentResult("omission", score, story_index, page_index, end, total, next_expected, f"Possível omissão de cerca de {skipped} palavras.")

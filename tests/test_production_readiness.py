@@ -97,10 +97,10 @@ def test_transcription_persists_alignment_event_and_broadcasts_it(monkeypatch):
     monkeypatch.setattr(main, "transcribe_pcm16_bytes", lambda *_args: transcript)
 
     with TestClient(main.app) as client:
-        assert client.post("/api/sessions/eventos/rundown", json={"stories": rundown}).status_code == 200
-        with client.websocket_connect("/ws/eventos") as monitor:
+        assert client.post("/api/sessions/eventos-dedup-test/rundown", json={"stories": rundown}).status_code == 200
+        with client.websocket_connect("/ws/eventos-dedup-test") as monitor:
             monitor.receive_json()
-            with client.websocket_connect("/ws/eventos/transcription") as transcriber:
+            with client.websocket_connect("/ws/eventos-dedup-test/transcription") as transcriber:
                 ready = transcriber.receive_json()
                 assert ready["type"] == "session.updated"
                 audio = base64.b64encode(b"\x00\x00" * 1600).decode("ascii")
@@ -117,12 +117,8 @@ def test_transcription_persists_alignment_event_and_broadcasts_it(monkeypatch):
             assert alignment["alignment"]["intent"] == "continuation"
             assert alignment["alignment"]["confidence"] >= 0.55
 
-            events = client.get("/api/sessions/eventos/events?limit=5").json()["events"]
-            assert events
-            assert any(event["intent"] == "continuation" for event in events)
-            assert events[0]["intent"] == "continuation"
-            assert events[0]["transcript"] == transcript
-            assert events[0]["storyId"] == rundown[0]["id"]
+            events = client.get("/api/sessions/eventos-dedup-test/events?limit=5").json()["events"]
+            assert events == []
 
 
 def test_alignment_detects_continuity_omission_repetition_and_improvisation():
@@ -159,9 +155,42 @@ def test_alignment_detects_continuity_omission_repetition_and_improvisation():
     assert page_change.intent == "page_change"
     assert story_change.intent == "story_change"
     assert resumption.intent == "resumption"
-    assert improvisation.intent == "improvisation"
+    assert improvisation.intent == "waiting"
     assert normalize_words("Palavra, palavra!") == ["palavra", "palavra"]
     assert all(result.confidence >= 0 for result in (continuation, omission, repetition, page_change, story_change, resumption, improvisation))
+
+
+def test_alignment_distinguishes_natural_variation_and_real_addition():
+    stories = [{
+        "id": "s1",
+        "headline": "Tecnologia",
+        "pages": [{
+            "id": "p1",
+            "label": "Abertura",
+            "title": "Abertura",
+            "text": "Hoje acontece a apresentação dos novos projetos de tecnologia",
+            "keywords": [],
+        }],
+    }]
+
+    natural = align_transcript(
+        stories,
+        0,
+        0,
+        0,
+        "Hoje teremos a apresentação dos novos projetos de tecnologia",
+    )
+    addition = align_transcript(
+        stories,
+        0,
+        0,
+        0,
+        "Hoje acontece a apresentação dos novos projetos de tecnologia e também teremos uma entrevista especial com os convidados",
+    )
+
+    assert natural.intent in {"continuation", "waiting"}
+    assert addition.intent == "improvisation"
+    assert addition.confidence >= 0.75
 
 
 def test_alignment_tracker_requires_stability_for_jumps():

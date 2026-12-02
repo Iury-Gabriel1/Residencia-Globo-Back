@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketState
 
-from alignment import AlignmentTracker, align_transcript
+from alignment import AlignmentTracker, align_transcript, normalize_words
 from speech_metrics import compute_segment_metrics, validate_live_metrics
 from vad import VoiceActivityDetector
 from database import (
@@ -518,6 +518,68 @@ def schedule_background(coro: Any) -> asyncio.Task[Any]:
     return task
 
 
+def _speech_fingerprint(intent: str, transcript: str) -> str:
+    words = normalize_words(transcript)
+    if intent not in {"improvisation", "omission", "repetition"}:
+        return ""
+    return " ".join(words[-12:])
+
+
+async def _persist_speech_event(
+    db: AsyncSession,
+    session_id: str,
+    story_id: str,
+    page_id: str,
+    intent: str,
+    confidence: float,
+    transcript: str,
+    message: str,
+    metrics: dict[str, Any],
+) -> SpeechEventRecord:
+    fingerprint = _speech_fingerprint(intent, transcript)
+    if fingerprint:
+        recent = (
+            await db.execute(
+                select(SpeechEventRecord)
+                .where(
+                    SpeechEventRecord.session_id == session_id,
+                    SpeechEventRecord.intent == intent,
+                    SpeechEventRecord.story_id == story_id,
+                    SpeechEventRecord.page_id == page_id,
+                )
+                .order_by(SpeechEventRecord.created_at.desc())
+                .limit(20)
+            )
+        ).scalars().all()
+        for record in recent:
+            existing = _speech_fingerprint(intent, record.transcript)
+            if not existing or not fingerprint:
+                continue
+            existing_words = existing.split()
+            fingerprint_words = fingerprint.split()
+            overlap = len(set(existing_words) & set(fingerprint_words))
+            denominator = max(1, min(len(existing_words), len(fingerprint_words)))
+            if existing == fingerprint or overlap / denominator >= 0.8:
+                record.transcript = transcript[:4000]
+                record.confidence = max(record.confidence, confidence)
+                record.message = message
+                record.metrics = metrics
+                return record
+
+    record = SpeechEventRecord(
+        session_id=session_id,
+        intent=intent,
+        confidence=confidence,
+        transcript=transcript[:4000],
+        message=message,
+        story_id=story_id,
+        page_id=page_id,
+        metrics=metrics,
+    )
+    db.add(record)
+    return record
+
+
 async def apply_speech_alignment(
     session_id: str,
     transcript: str,
@@ -571,18 +633,18 @@ async def apply_speech_alignment(
                 current["operatorOverride"] = False
             elif should_apply and words.intent in {"continuation", "omission", "repetition"}:
                 current["scrollPosition"] = min(1.0, words.cursor_word / max(1, words.total_words))
-            db.add(
-                SpeechEventRecord(
+            if words.intent in {"improvisation", "omission", "repetition", "page_change", "story_change", "resumption"}:
+                await _persist_speech_event(
+                    db,
                     session_id=session_id,
-                    intent=words.intent,
-                    confidence=words.confidence,
-                    transcript=transcript[:4000],
-                    message=words.message,
                     story_id=current["editorialStories"][words.story_index]["id"],
                     page_id=current["editorialStories"][words.story_index]["pages"][words.page_index]["id"],
+                    intent=words.intent,
+                    confidence=words.confidence,
+                    transcript=transcript,
+                    message=words.message,
                     metrics=metrics.as_dict(),
                 )
-            )
             saved_state: dict[str, Any] | None = None
             if manual_hold:
                 # Somente o evento é persistido; o estado operacional permanece intacto.
