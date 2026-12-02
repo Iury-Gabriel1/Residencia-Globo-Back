@@ -83,6 +83,8 @@ alignment_trackers: dict[str, AlignmentTracker] = defaultdict(AlignmentTracker)
 latest_speech_metrics: dict[str, dict[str, Any]] = {}
 last_alignment_by_session: dict[str, dict[str, Any]] = {}
 voice_detectors: dict[str, VoiceActivityDetector] = defaultdict(VoiceActivityDetector)
+segment_results: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+segment_sequences: dict[str, set[str]] = defaultdict(set)
 model_warmup_task: asyncio.Task[None] | None = None
 background_tasks: set[asyncio.Task[Any]] = set()
 
@@ -791,6 +793,13 @@ async def realtime_transcription_endpoint(
                 continue
 
             message_type = message.get("type") if isinstance(message, dict) else None
+            if message_type == "ping":
+                await websocket.send_json({
+                    "type": "pong",
+                    "timestamp": message.get("timestamp"),
+                    "serverTimestamp": datetime.now(timezone.utc).isoformat(),
+                })
+                continue
             if message_type == "speech_metrics":
                 try:
                     metrics = validate_live_metrics(message.get("metrics"))
@@ -809,6 +818,8 @@ async def realtime_transcription_endpoint(
 
             if message_type == "input_audio_buffer.append":
                 encoded_audio = message.get("audio")
+                segment_id = message.get("segment_id")
+                sequence = message.get("sequence")
                 if not isinstance(encoded_audio, str):
                     await websocket.send_json({"type": "error", "message": "Bloco de áudio inválido."})
                     continue
@@ -838,17 +849,34 @@ async def realtime_transcription_endpoint(
                 await websocket.send_json({"type": "error", "message": "Evento de transcrição não permitido."})
                 continue
 
+            item_id = message.get("segment_id")
+            if not isinstance(item_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{8,128}", item_id):
+                item_id = uuid.uuid4().hex
+            if item_id in segment_sequences[session_id]:
+                cached = segment_results[session_id].get(item_id)
+                if cached:
+                    await websocket.send_json({"type": "input_audio_buffer.committed", "item_id": item_id, "duplicate": True})
+                    await websocket.send_json({
+                        "type": "conversation.item.input_audio_transcription.completed",
+                        "item_id": item_id,
+                        "transcript": cached["transcript"],
+                        "duplicate": True,
+                    })
+                else:
+                    await websocket.send_json({"type": "input_audio_buffer.committed", "item_id": item_id, "duplicate": True})
+                continue
+            segment_sequences[session_id].add(item_id)
+
             audio_bytes = bytes(audio_buffer)
             audio_buffer.clear()
             if not audio_bytes:
+                segment_sequences[session_id].discard(item_id)
                 continue
 
             duration_ms = len(audio_bytes) / 2 / REALTIME_AUDIO_SAMPLE_RATE * 1000.0
             speech_detected, pause_ms = voice_detectors[session_id].commit()
             ended_at = datetime.now(timezone.utc)
             started_at = ended_at - timedelta(milliseconds=duration_ms)
-
-            item_id = uuid.uuid4().hex
             await websocket.send_json({"type": "input_audio_buffer.committed", "item_id": item_id})
             await websocket.send_json(
                 {
@@ -889,6 +917,11 @@ async def realtime_transcription_endpoint(
                 started_at=started_at.isoformat(),
                 ended_at=ended_at.isoformat(),
             ).as_dict()
+            segment_results[session_id][item_id] = {
+                "transcript": transcript,
+                "startedAt": started_at.isoformat(),
+                "endedAt": ended_at.isoformat(),
+            }
             await websocket.send_json(
                 {
                     "type": "conversation.item.input_audio_transcription.completed",

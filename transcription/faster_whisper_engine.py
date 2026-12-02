@@ -84,6 +84,9 @@ class FasterWhisperEngine(TranscriptionEngine):
                 beam_size=5,
                 vad_filter=True,
                 condition_on_previous_text=False,
+                no_speech_threshold=0.6,
+                log_prob_threshold=-1.0,
+                compression_ratio_threshold=2.4,
             )
             return " ".join(segment.text.strip() for segment in segments).strip()
 

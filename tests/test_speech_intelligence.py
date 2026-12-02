@@ -94,6 +94,44 @@ def test_transcription_websocket_accepts_multiple_commits(monkeypatch):
     assert metrics["ppm"] > 0
 
 
+def test_realtime_segment_id_deduplicates_replayed_commit(monkeypatch):
+    calls = []
+
+    def fake_transcribe(contents: bytes, sample_rate: int, model: str) -> str:
+        calls.append((len(contents), sample_rate, model))
+        return "Trecho confirmado único."
+
+    monkeypatch.setattr(main, "transcribe_pcm16_bytes", fake_transcribe)
+    with TestClient(main.app) as client:
+        with client.websocket_connect("/ws/dedup-transcription/transcription?model=whisper") as websocket:
+            websocket.receive_json()
+            websocket.send_json({"type": "ping", "timestamp": "2026-12-01T23:00:00Z"})
+            pong = websocket.receive_json()
+            assert pong["type"] == "pong"
+
+            websocket.send_json({
+                "type": "input_audio_buffer.append",
+                "audio": base64.b64encode(b"\x00\x40" * 4800).decode(),
+                "segment_id": "segment-stable-001",
+                "sequence": 1,
+            })
+            websocket.send_json({"type": "input_audio_buffer.commit", "segment_id": "segment-stable-001", "sequence": 1})
+            assert websocket.receive_json()["type"] == "input_audio_buffer.committed"
+            assert websocket.receive_json()["type"] == "transcription.started"
+            assert websocket.receive_json()["type"] == "conversation.item.input_audio_transcription.delta"
+            completed = websocket.receive_json()
+            assert completed["transcript"] == "Trecho confirmado único."
+
+            websocket.send_json({"type": "input_audio_buffer.commit", "segment_id": "segment-stable-001", "sequence": 1})
+            duplicate = websocket.receive_json()
+            repeated = websocket.receive_json()
+            assert duplicate["duplicate"] is True
+            assert repeated["duplicate"] is True
+            assert repeated["transcript"] == "Trecho confirmado único."
+
+    assert len(calls) == 1
+
+
 def test_manual_control_blocks_ai_and_requires_explicit_resume():
     rundown = load_rundown()
     story = rundown[0]
