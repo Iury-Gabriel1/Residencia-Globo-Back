@@ -80,9 +80,7 @@ class GeminiEngine(TranscriptionEngine):
 
         config = types.LiveConnectConfig(
             response_modalities=["TEXT"],
-            input_audio_transcription=types.AudioTranscriptionConfig(
-                language_codes=["pt-BR"],
-            ),
+            input_audio_transcription=types.AudioTranscriptionConfig(),
         )
         finals: list[str] = []
         interims: list[str] = []
