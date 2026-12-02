@@ -157,6 +157,8 @@ class TranscriptionService:
         # Nemotron abre um stream cache-aware real, com tokens incrementais por sessão.
         if model == "nemotron" and open_model_stream:
             engine = self._ensure_engine("nemotron")
+        elif model == "gemini":
+            engine = self._ensure_engine("gemini")
         else:
             engine = self._fallback
         await self.manager.start(session_id, on_delta, engine=engine)

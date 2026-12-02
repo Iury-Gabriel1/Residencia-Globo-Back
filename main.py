@@ -28,6 +28,7 @@ from database import (
     PageRecord,
     SessionRecord,
     SpeechEventRecord,
+    SpeechEventTombstone,
     StoryRecord,
     close_database,
     init_database,
@@ -537,8 +538,16 @@ async def _persist_speech_event(
     transcript: str,
     message: str,
     metrics: dict[str, Any],
-) -> SpeechEventRecord:
+) -> SpeechEventRecord | None:
     fingerprint = _speech_fingerprint(intent, transcript)
+    tombstones = (
+        await db.execute(
+            select(SpeechEventTombstone)
+            .where(SpeechEventTombstone.session_id == session_id)
+        )
+    ).scalars().all()
+    if any(record.fingerprint == fingerprint for record in tombstones if fingerprint):
+        return None
     if fingerprint:
         recent = (
             await db.execute(
@@ -642,6 +651,7 @@ async def apply_speech_alignment(
                 "spokenText": transcript,
                 "status": "saved",
             }
+            persisted_event: SpeechEventRecord | None = None
             if should_apply and words.intent in {"page_change", "story_change", "resumption"}:
                 current["selectedStory"] = words.story_index
                 current["pageIndex"] = words.page_index
@@ -651,7 +661,7 @@ async def apply_speech_alignment(
             elif should_apply and words.intent in {"continuation", "omission", "repetition"}:
                 current["scrollPosition"] = min(1.0, words.cursor_word / max(1, words.total_words))
             if words.intent in {"improvisation", "omission", "repetition", "page_change", "story_change", "resumption"}:
-                await _persist_speech_event(
+                persisted_event = await _persist_speech_event(
                     db,
                     session_id=session_id,
                     story_id=current["editorialStories"][words.story_index]["id"],
@@ -675,6 +685,8 @@ async def apply_speech_alignment(
     event["originalText"] = original_text
     event["spokenText"] = transcript[:1800]
     event["metrics"] = persisted_metrics
+    if persisted_event is not None:
+        event["eventId"] = persisted_event.id
     last_alignment_by_session[session_id] = event
     await broadcast(session_id, {"type": "alignment", "sessionId": session_id, "alignment": event})
     await publish_speech_metrics(session_id, metrics.as_dict())
@@ -1112,6 +1124,40 @@ async def get_speech_events(session_id: str, limit: int = 50) -> dict[str, Any]:
             for record in records
         ],
     }
+
+
+@app.delete("/api/sessions/{session_id}/events/{event_id}")
+async def delete_speech_event(session_id: str, event_id: int) -> dict[str, Any]:
+    validate_session_id(session_id)
+    async with session_locks[session_id]:
+        async with session_factory() as db:
+            record = (
+                await db.execute(
+                    select(SpeechEventRecord).where(
+                        SpeechEventRecord.session_id == session_id,
+                        SpeechEventRecord.id == event_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if record is None:
+                return {"ok": True, "sessionId": session_id, "eventId": event_id, "deleted": True, "duplicate": True}
+            fingerprint = _speech_fingerprint(record.intent, record.transcript)
+            db.add(SpeechEventTombstone(
+                session_id=session_id,
+                event_id=event_id,
+                fingerprint=fingerprint,
+            ))
+            await db.delete(record)
+            await db.commit()
+    await broadcast(
+        session_id,
+        {
+            "type": "speech_event_deleted",
+            "sessionId": session_id,
+            "eventId": event_id,
+        },
+    )
+    return {"ok": True, "sessionId": session_id, "eventId": event_id, "deleted": True}
 
 
 @app.post("/api/sessions/{session_id}/state")

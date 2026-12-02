@@ -103,6 +103,18 @@ class SpeechEventRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
+class SpeechEventTombstone(Base):
+    """Marcação persistente de eventos excluídos para impedir recriação tardia."""
+
+    __tablename__ = "teleprompter_speech_event_tombstones"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[str] = mapped_column(String(128), index=True)
+    event_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fingerprint: Mapped[str] = mapped_column(String(512), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
 class StoryRecord(Base):
     __tablename__ = "teleprompter_stories"
     __table_args__ = (UniqueConstraint("session_id", "position"),)

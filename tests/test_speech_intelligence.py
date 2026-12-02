@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
+from database import SpeechEventRecord, session_factory
 from speech_metrics import compute_segment_metrics
 from vad import VoiceActivityDetector
 
@@ -130,6 +131,43 @@ def test_realtime_segment_id_deduplicates_replayed_commit(monkeypatch):
             assert repeated["transcript"] == "Trecho confirmado único."
 
     assert len(calls) == 1
+
+
+def test_speech_event_delete_is_idempotent_and_broadcasts(monkeypatch):
+    rundown = load_rundown()
+    with TestClient(main.app) as client:
+        assert client.post("/api/sessions/delete-sync/rundown", json={"stories": rundown}).status_code == 200
+
+        async def create_event() -> int:
+            async with session_factory() as db:
+                record = SpeechEventRecord(
+                    session_id="delete-sync",
+                    intent="improvisation",
+                    confidence=0.82,
+                    transcript="texto improvisado",
+                    message="Trecho adicional reconhecido",
+                    story_id=rundown[0]["id"],
+                    page_id=rundown[0]["pages"][0]["id"],
+                    metrics={"status": "saved", "spokenText": "texto improvisado"},
+                )
+                db.add(record)
+                await db.commit()
+                await db.refresh(record)
+                return record.id
+
+        event_id = asyncio.run(create_event())
+        with client.websocket_connect("/ws/delete-sync") as monitor:
+            monitor.receive_json()
+            deleted = client.delete(f"/api/sessions/delete-sync/events/{event_id}")
+            assert deleted.status_code == 200
+            assert deleted.json()["deleted"] is True
+            notification = monitor.receive_json()
+            assert notification["type"] == "speech_event_deleted"
+            assert notification["eventId"] == event_id
+
+        assert client.get("/api/sessions/delete-sync/events").json()["events"] == []
+        repeated = client.delete(f"/api/sessions/delete-sync/events/{event_id}")
+        assert repeated.json()["duplicate"] is True
 
 
 def test_manual_control_blocks_ai_and_requires_explicit_resume():
