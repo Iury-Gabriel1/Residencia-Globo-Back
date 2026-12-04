@@ -1048,6 +1048,8 @@ async def apply_speech_alignment(
     event["manualHold"] = manual_hold
     event["autoStarted"] = auto_started
     event["originalText"] = original_text
+    event["storyId"] = target_story.get("id")
+    event["pageId"] = target_page.get("id") if target_page else None
     event["spokenText"] = (words.improvised_text or transcript)[:1800]
     event["positionPercent"] = position_percent
     event["pageTitle"] = persisted_metrics["pageTitle"]

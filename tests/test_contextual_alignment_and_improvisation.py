@@ -162,6 +162,46 @@ def test_speaking_another_page_title_switches_immediately_and_starts_at_its_body
     assert should_apply is True
 
 
+def test_spoken_page_title_with_navigation_words_switches_to_unique_page():
+    stories = _sample_stories()
+
+    result, should_apply, _ = SessionAlignmentEngine().process(
+        stories, 0, 0, 8, "Agora vamos para a página Expansão"
+    )
+
+    assert result.intent == "page_change"
+    assert result.page_title_match is True
+    assert result.page_index == 1
+    assert should_apply is True
+
+
+def test_page_title_alignment_updates_the_session_page_and_identifies_its_script():
+    stories = _sample_stories()
+    with TestClient(main.app) as client:
+        imported = client.post(
+            "/api/sessions/page-title-live/rundown",
+            json={"stories": stories},
+        )
+        assert imported.status_code == 200
+
+        event = asyncio.run(
+            main.apply_speech_alignment(
+                "page-title-live",
+                "Agora vamos para a página Expansão",
+                duration_ms=2_500,
+                speech_detected=True,
+            )
+        )
+
+        saved = client.get("/api/sessions/page-title-live/state").json()["state"]
+
+    assert event is not None
+    assert event["applied"] is True
+    assert event["storyId"] == stories[0]["id"]
+    assert event["pageId"] == stories[0]["pages"][1]["id"]
+    assert saved["pageIndex"] == 1
+
+
 def test_duplicate_page_titles_are_not_used_as_automatic_jump_targets():
     stories = _sample_stories()
     stories[1]["pages"][0]["title"] = "Expansão"

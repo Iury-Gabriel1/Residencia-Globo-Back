@@ -29,6 +29,7 @@ _FILLER_WORDS = frozenset({
     "ah", "ahn", "eh", "hm", "hmm", "ne", "tipo", "assim", "bom", "olha",
     "entao", "certo", "ok", "tudo", "bem", "ta", "uai", "enfim",
 })
+_PAGE_TITLE_CUES = frozenset({"pagina", "bloco", "materia", "reportagem", "parte", "quadro"})
 
 _SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"objetivo", "intencao", "proposito", "meta", "finalidade"}),
@@ -431,7 +432,7 @@ def _match_page_title(
         word for word in spoken
         if word not in _STOPWORDS and word not in _FILLER_WORDS
     ]
-    if not spoken_content or len(spoken_content) > 10:
+    if not spoken_content or len(spoken_content) > 14:
         return None
 
     matches: list[tuple[float, int, int, int]] = []
@@ -443,7 +444,8 @@ def _match_page_title(
             ]
             if not title_words or len(title_words) > len(spoken_content):
                 continue
-            if len(title_words) == 1 and len(spoken_content) > 3:
+            has_explicit_page_cue = any(word in _PAGE_TITLE_CUES for word in spoken_content)
+            if len(title_words) == 1 and len(spoken_content) > 3 and not has_explicit_page_cue:
                 continue
 
             best_score = 0.0
@@ -456,7 +458,7 @@ def _match_page_title(
                 ]
                 if similarities and min(similarities) >= 0.78:
                     best_score = max(best_score, sum(similarities) / len(similarities))
-            if not best_score or len(spoken_content) - len(title_words) > 4:
+            if not best_score or len(spoken_content) - len(title_words) > 6:
                 continue
             if len(title_words) == 1 and best_score < 0.92:
                 continue
