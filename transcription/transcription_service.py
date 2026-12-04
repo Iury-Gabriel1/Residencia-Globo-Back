@@ -55,7 +55,12 @@ class TranscriptionService:
             return "whisper"
         if self.configured == "gemini" and self._gemini.status().available:
             return "gemini"
-        if self.configured == "nemotron" or self.nemotron_usable():
+        if self.configured == "nemotron":
+            return "nemotron"
+        # Auto mode: prefer Gemini when API key is configured, then Nemotron, then Whisper
+        if self._gemini.status().available:
+            return "gemini"
+        if self.nemotron_usable():
             return "nemotron"
         return "whisper"
 
@@ -81,7 +86,11 @@ class TranscriptionService:
             elif self.configured == "gemini":
                 order = [self._gemini, self._fallback]
             else:
-                order = [self._nemotron, self._fallback]
+                # Auto mode: prefer Gemini when available, then Nemotron, then Whisper
+                if self._gemini.status().available:
+                    order = [self._gemini, self._nemotron, self._fallback]
+                else:
+                    order = [self._nemotron, self._fallback]
             problems: list[str] = []
             for candidate in order:
                 try:

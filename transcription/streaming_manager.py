@@ -3,22 +3,25 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Union
 
 from .audio_processor import NEMOTRON_SAMPLE_RATE, prepare_for_engine, rms
 from .base import EngineStatus, StreamCallbacks, TranscriptionEngine
+from .gemini_engine import GeminiStream
 from .nemotron_engine import NemotronStream
 
 logger = logging.getLogger("teleprompter.asr")
 
 DeltaHandler = Callable[[str], None]
 
+StreamType = Union[NemotronStream, GeminiStream]
+
 
 @dataclass
 class ActiveStream:
     engine_name: str
     engine: TranscriptionEngine
-    stream: NemotronStream | None = None
+    stream: StreamType | None = None
     chunks: list[bytes] = field(default_factory=list)
     samples: int = 0
     speech_detected: bool = False
@@ -41,6 +44,13 @@ class StreamingManager:
     def engine(self) -> TranscriptionEngine:
         return self._engine_provider()
 
+    def _get_stream_sample_rate(self, engine_name: str) -> int:
+        if engine_name == "nemotron":
+            return NEMOTRON_SAMPLE_RATE
+        if engine_name == "gemini":
+            return 16_000
+        return 24_000
+
     async def start(
         self,
         session_id: str,
@@ -57,9 +67,9 @@ class StreamingManager:
                         logger.exception("Falha ao encerrar stream anterior durante reconexão")
             engine = engine or self.engine
             active = ActiveStream(engine_name=engine.name, engine=engine)
-            if engine.name == "nemotron":
+            if engine.name in ("nemotron", "gemini"):
                 await engine.ensure_ready()
-                active.stream = engine.open_stream(StreamCallbacks(on_delta=on_delta))  # type: ignore[attr-defined]
+                active.stream = engine.open_stream(StreamCallbacks(on_delta=on_delta))
             self._active[session_id] = active
 
     async def append(self, session_id: str, pcm16: bytes, sample_rate: int) -> None:
@@ -67,7 +77,8 @@ class StreamingManager:
             active = self._active.get(session_id)
         if active is None:
             raise KeyError("Não há stream ativo para esta sessão.")
-        float_samples = prepare_for_engine(pcm16, sample_rate, NEMOTRON_SAMPLE_RATE)
+        stream_sample_rate = self._get_stream_sample_rate(active.engine_name)
+        float_samples = prepare_for_engine(pcm16, sample_rate, stream_sample_rate)
         if rms(float_samples) >= 0.008:
             active.speech_detected = True
         active.samples += len(float_samples)
@@ -89,7 +100,9 @@ class StreamingManager:
             return ""
         pcm = b"".join(active.chunks)
         engine = active.engine
-        return await engine.transcribe_samples(pcm, NEMOTRON_SAMPLE_RATE if engine.name == "nemotron" else 24_000)
+        stream_sample_rate = self._get_stream_sample_rate(active.engine_name)
+        fallback_rate = stream_sample_rate if engine.name in ("nemotron", "gemini") else 24_000
+        return await engine.transcribe_samples(pcm, fallback_rate)
 
     async def cancel(self, session_id: str, keep_buffer: bool = False) -> None:
         async with self._lock:
