@@ -143,6 +143,7 @@ class AlignmentResult:
     previous_text: str = ""
     next_text: str = ""
     end_of_page: bool = False
+    page_title_match: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -161,6 +162,7 @@ class AlignmentResult:
             "previousText": self.previous_text,
             "nextText": self.next_text,
             "endOfPage": self.end_of_page,
+            "pageTitleMatch": self.page_title_match,
         }
 
 
@@ -419,6 +421,88 @@ def _excerpt_around(
     )
 
 
+def _match_page_title(
+    stories: list[dict[str, Any]],
+    current_story: int,
+    current_page: int,
+    spoken: list[str],
+) -> AlignmentResult | None:
+    spoken_content = [
+        word for word in spoken
+        if word not in _STOPWORDS and word not in _FILLER_WORDS
+    ]
+    if not spoken_content or len(spoken_content) > 10:
+        return None
+
+    matches: list[tuple[float, int, int, int]] = []
+    for story_index, story in enumerate(stories):
+        for page_index, page in enumerate(story.get("pages") or []):
+            title_words = [
+                word for word in normalize_words(page.get("title", ""))
+                if word not in _STOPWORDS and word not in _FILLER_WORDS
+            ]
+            if not title_words or len(title_words) > len(spoken_content):
+                continue
+            if len(title_words) == 1 and len(spoken_content) > 3:
+                continue
+
+            best_score = 0.0
+            for start in range(len(spoken_content) - len(title_words) + 1):
+                similarities = [
+                    word_similarity(expected, actual)
+                    for expected, actual in zip(
+                        title_words, spoken_content[start : start + len(title_words)]
+                    )
+                ]
+                if similarities and min(similarities) >= 0.78:
+                    best_score = max(best_score, sum(similarities) / len(similarities))
+            if not best_score or len(spoken_content) - len(title_words) > 4:
+                continue
+            if len(title_words) == 1 and best_score < 0.92:
+                continue
+            matches.append((best_score, story_index, page_index, len(title_words)))
+
+    matches.sort(reverse=True)
+    if not matches:
+        return None
+
+    best_score, story_index, page_index, matched_words = matches[0]
+    if story_index == current_story and page_index == current_page:
+        return None
+    if len(matches) > 1 and matches[1][1:3] != (story_index, page_index):
+        if best_score - matches[1][0] < 0.08:
+            return None
+
+    story = stories[story_index]
+    page = story["pages"][page_index]
+    words = page_words(story, page)
+    body_offset = page_body_offset(story, page)
+    next_expected = " ".join(words[body_offset : body_offset + 8])
+    intent = (
+        "story_change" if story_index != current_story
+        else "resumption" if page_index < current_page
+        else "page_change"
+    )
+    label = page.get("title") or page.get("label") or "página identificada"
+    previous_text, _ = _excerpt_around(story, page, body_offset, body_offset)
+    return AlignmentResult(
+        intent,
+        min(0.99, best_score),
+        story_index,
+        page_index,
+        body_offset,
+        len(words),
+        next_expected,
+        f"Título reconhecido: {label}.",
+        confidence_level="high",
+        matched_words=matched_words,
+        matched_content_words=matched_words,
+        previous_text=previous_text,
+        next_text=next_expected,
+        page_title_match=True,
+    )
+
+
 def align_transcript(
     stories: list[dict[str, Any]],
     current_story: int,
@@ -431,19 +515,6 @@ def align_transcript(
     raw_all = raw_tokens(transcript)
     spoken = spoken_all[-28:]
     spoken_raw = raw_all[-28:] if len(raw_all) == len(spoken_all) else spoken
-    if len(spoken) < 4:
-        return AlignmentResult(
-            "waiting",
-            0.0,
-            current_story,
-            current_page,
-            cursor_word,
-            0,
-            "",
-            "Aguardando mais palavras reconhecidas.",
-            confidence_level="insufficient",
-        )
-
     if not stories:
         return AlignmentResult(
             "waiting", 0.0, current_story, current_page, cursor_word, 0, "",
@@ -453,6 +524,23 @@ def align_transcript(
     safe_story = min(max(0, current_story), len(stories) - 1)
     safe_pages = stories[safe_story].get("pages") or []
     safe_page = min(max(0, current_page), max(0, len(safe_pages) - 1))
+    title_match = _match_page_title(stories, safe_story, safe_page, spoken)
+    if title_match is not None:
+        return title_match
+
+    if len(spoken) < 4:
+        return AlignmentResult(
+            "waiting",
+            0.0,
+            safe_story,
+            safe_page,
+            cursor_word,
+            0,
+            "",
+            "Aguardando mais palavras reconhecidas.",
+            confidence_level="insufficient",
+        )
+
     current_words = page_words(stories[safe_story], safe_pages[safe_page]) if safe_pages else []
     current_body_offset = page_body_offset(stories[safe_story], safe_pages[safe_page]) if safe_pages else 0
     near_page_end = bool(current_words) and cursor_word >= max(current_body_offset + 2, int(len(current_words) * 0.65))
@@ -940,7 +1028,10 @@ class SessionAlignmentEngine:
 
         # Transição automática ao concluir o último trecho da página atual (sem esperar pela próxima página).
         self.tracker.feed(result)
-        should_apply = self.tracker.should_apply(result)
+        should_apply = (
+            result.page_title_match
+            and result.confidence >= 0.94
+        ) or self.tracker.should_apply(result)
 
         if result.intent == "improvisation":
             improv_payload = {

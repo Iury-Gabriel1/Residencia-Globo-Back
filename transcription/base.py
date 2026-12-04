@@ -60,6 +60,7 @@ class TranscriptionEngine(ABC):
         sample_rate: int,
         initial_prompt: str | None = None,
         on_partial: PartialHandler | None = None,
+        custom_vocabulary: list[str] | None = None,
     ) -> str:
         """Transcreve PCM16 mono. Deve aceitar qualquer taxa de amostragem suportada."""
 

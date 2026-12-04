@@ -18,11 +18,11 @@ from .base import EngineStatus, PartialHandler, TranscriptionEngine
 logger = logging.getLogger("teleprompter.asr")
 
 # Único modelo de reconhecimento suportado pelo produto.
-DEFAULT_MODEL = "gemini-3.5-transcribe-live"
-DEFAULT_LANGUAGE = "pt-BR"
+DEFAULT_MODEL = "gemini-4-live"
 DEFAULT_TIMEOUT_SECONDS = 12.0
 DEFAULT_FINAL_GRACE_SECONDS = 0.8
 SEND_CHUNK_BYTES = 3_200  # ~100 ms de PCM16 mono a 16 kHz
+LEGACY_MODEL_ALIASES = {"gemini-3.5-transcribe-live": DEFAULT_MODEL}
 
 
 class GeminiTranscriptionError(RuntimeError):
@@ -97,9 +97,15 @@ class GeminiEngine(TranscriptionEngine):
 
     def __init__(self) -> None:
         super().__init__()
-        self._model_name = os.getenv("GEMINI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+        configured_model = os.getenv("GEMINI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+        self._model_name = LEGACY_MODEL_ALIASES.get(configured_model, configured_model)
+        if self._model_name != configured_model:
+            logger.warning(
+                "GEMINI_MODEL=%s não é mais suportado; usando %s.",
+                configured_model,
+                self._model_name,
+            )
         self._api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        self._language = os.getenv("GEMINI_LANGUAGE", DEFAULT_LANGUAGE).strip() or DEFAULT_LANGUAGE
         self._client: genai.Client | None = None
         self._load_lock = threading.Lock()
         self._timeout_seconds = max(
@@ -136,11 +142,19 @@ class GeminiEngine(TranscriptionEngine):
             return
         await asyncio.to_thread(self.ensure_ready_sync)
 
-    def _live_config(self) -> types.LiveConnectConfig:
-        language_codes = [self._language] if self._language else []
+    def _live_config(self, custom_vocabulary: list[str] | None = None) -> types.LiveConnectConfig:
+        vocabulary = list(
+            dict.fromkeys(
+                " ".join(term.split())
+                for term in (custom_vocabulary or [])
+                if term.strip()
+            )
+        )[:100]
         return types.LiveConnectConfig(
             response_modalities=["TEXT"],
-            input_audio_transcription=types.AudioTranscriptionConfig(language_codes=language_codes),
+            input_audio_transcription=types.AudioTranscriptionConfig(
+                custom_vocabulary=vocabulary or None,
+            ),
         )
 
     async def transcribe_samples(
@@ -149,8 +163,9 @@ class GeminiEngine(TranscriptionEngine):
         sample_rate: int,
         initial_prompt: str | None = None,
         on_partial: PartialHandler | None = None,
+        custom_vocabulary: list[str] | None = None,
     ) -> str:
-        # O Live API usa o próprio contexto do áudio; não há prompt textual.
+        # A API Live aplica o vocabulário de contexto sem uma chamada extra de geração.
         del initial_prompt
         await self.ensure_ready()
         assert self._client is not None
@@ -163,7 +178,7 @@ class GeminiEngine(TranscriptionEngine):
         last_error: BaseException | None = None
         for attempt in range(1, self._max_attempts + 1):
             try:
-                return await self._transcribe_once(audio_bytes, on_partial)
+                return await self._transcribe_once(audio_bytes, on_partial, custom_vocabulary)
             except asyncio.CancelledError:
                 raise
             except BaseException as error:
@@ -182,7 +197,10 @@ class GeminiEngine(TranscriptionEngine):
         ) from last_error
 
     async def _transcribe_once(
-        self, audio_bytes: bytes, on_partial: PartialHandler | None
+        self,
+        audio_bytes: bytes,
+        on_partial: PartialHandler | None,
+        custom_vocabulary: list[str] | None = None,
     ) -> str:
         assert self._client is not None
         del on_partial  # O SDK atual entrega apenas a transcrição final por turno.
@@ -193,7 +211,8 @@ class GeminiEngine(TranscriptionEngine):
         turn_complete = False
 
         async with self._client.aio.live.connect(
-            model=self._model_name, config=self._live_config()
+            model=self._model_name,
+            config=self._live_config(custom_vocabulary),
         ) as session:
             async def receive() -> None:
                 nonlocal last_final_at, receive_error, turn_complete
@@ -253,6 +272,10 @@ class GeminiEngine(TranscriptionEngine):
         transcript = _merge_finals(finals)
         if not transcript and receive_error is not None:
             raise GeminiTranscriptionError(str(receive_error))
+        if not transcript:
+            raise GeminiTranscriptionError(
+                "Gemini encerrou a sessão sem retornar uma transcrição."
+            )
         return transcript
 
     def status(self) -> EngineStatus:

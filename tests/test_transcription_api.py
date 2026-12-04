@@ -1,4 +1,4 @@
-﻿from pathlib import Path
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -49,6 +49,20 @@ def test_transcribe_audio_accepts_explicit_gemini(monkeypatch):
 
     assert response.status_code == 200
     assert received == ["gemini"]
+
+
+def test_transcription_response_reports_migrated_gemini_model(monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-transcribe-live")
+    monkeypatch.setattr(main, "transcribe_audio_bytes", lambda *_args: "Texto Gemini.")
+
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/api/transcriptions",
+            files={"audio": ("gravacao.wav", b"audio-content", "audio/wav")},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["model"] == "gemini-4-live"
 
 
 def test_transcribe_audio_rejects_unknown_model():

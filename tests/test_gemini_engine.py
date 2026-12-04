@@ -139,14 +139,44 @@ def test_merge_finals_preserves_real_repetitions_and_cumulative_text():
     )
 
 
-def test_status_reports_single_gemini_engine_without_partial_streaming():
+def test_status_reports_single_gemini_engine_without_partial_streaming(monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-4-live")
     engine = GeminiEngine()
     engine._api_key = "chave-de-teste"
     status = engine.status()
 
     assert status.name == "gemini"
+    assert status.model == "gemini-4-live"
     assert status.supports_token_streaming is False
     assert status.available is True
+
+
+def test_live_config_uses_deduplicated_script_vocabulary_and_caps_it():
+    engine = GeminiEngine()
+
+    config = engine._live_config(["Saúde Digital", "Saúde Digital", *[f"termo {i}" for i in range(110)]])
+
+    vocabulary = config.input_audio_transcription.custom_vocabulary
+    assert vocabulary[0] == "Saúde Digital"
+    assert len(vocabulary) == 100
+    assert len(vocabulary) == len(set(vocabulary))
+
+
+def test_legacy_gemini_model_setting_is_migrated(monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-transcribe-live")
+
+    engine = GeminiEngine()
+
+    assert engine.status().model == "gemini-4-live"
+
+
+def test_empty_gemini_response_is_reported_as_transcription_failure():
+    engine = _engine_with(FakeSession(transcript=""))
+    engine._max_attempts = 1
+    samples = array.array("f", [0.0] * 1_600)
+
+    with pytest.raises(GeminiTranscriptionError, match="sem retornar uma transcrição"):
+        asyncio.run(engine.transcribe_samples(samples, 16_000))
 
 
 def test_transcription_failure_is_wrapped_after_retries():

@@ -12,7 +12,11 @@ from .audio_processor import (
     validate_pcm16,
 )
 from .base import EngineStatus, TranscriptionEngine
-from .gemini_engine import DEFAULT_MODEL as GEMINI_MODEL_ID, GeminiEngine
+from .gemini_engine import (
+    DEFAULT_MODEL as GEMINI_MODEL_ID,
+    LEGACY_MODEL_ALIASES,
+    GeminiEngine,
+)
 from .streaming_manager import DeltaHandler, StreamingManager
 
 logger = logging.getLogger("teleprompter.asr")
@@ -51,6 +55,7 @@ class TranscriptionService:
         model: str = "gemini",
         initial_prompt: str | None = None,
         on_partial: Any = None,
+        custom_vocabulary: list[str] | None = None,
     ) -> str:
         self.resolve_model(model)
         validate_pcm16(data, sample_rate)
@@ -59,6 +64,7 @@ class TranscriptionService:
             sample_rate,
             initial_prompt=initial_prompt,
             on_partial=on_partial,
+            custom_vocabulary=custom_vocabulary,
         )
 
     async def transcribe_file(
@@ -135,7 +141,8 @@ MAX_PCM_DURATION_SECONDS = MAX_PCM_DURATION_SECONDS
 
 def transcription_model_label(model: str | None = "gemini") -> str:
     service.resolve_model(model)
-    return os.getenv("GEMINI_MODEL", GEMINI_MODEL_ID).strip() or GEMINI_MODEL_ID
+    configured_model = os.getenv("GEMINI_MODEL", GEMINI_MODEL_ID).strip() or GEMINI_MODEL_ID
+    return LEGACY_MODEL_ALIASES.get(configured_model, configured_model)
 
 
 def preload_model() -> None:

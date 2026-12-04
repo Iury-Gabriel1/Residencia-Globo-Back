@@ -27,11 +27,14 @@ No Windows PowerShell, ative o ambiente com `.venv\Scripts\Activate.ps1`. Para r
 O backend cria as tabelas ao iniciar. Configure `DATABASE_URL` para outro endereço PostgreSQL em produção; codifique caracteres especiais da senha conforme URL encoding. Proteja o arquivo `.env` e não reutilize as credenciais de desenvolvimento em produção.
 
 O único provedor de reconhecimento de voz é o Gemini Live
-(`gemini-3.5-transcribe-live`). Configure `GEMINI_API_KEY` somente no ambiente
+(`gemini-4-live`). Configure `GEMINI_API_KEY` somente no ambiente
 seguro do backend. Sem a chave, o endpoint de transcrição responde com erro
 observável e as sessões de edição continuam funcionando. O endpoint de arquivos
 aceita MP3, MP4, MPEG, MPGA, M4A, WAV e WEBM de até 25 MB; o áudio é decodificado
 localmente com PyAV antes de ser enviado ao Gemini.
+
+Se `GEMINI_MODEL` ainda estiver configurado como `gemini-3.5-transcribe-live`,
+o backend migra automaticamente para `gemini-4-live`.
 
 A transcrição ao vivo usa o WebSocket `/ws/{session_id}/transcription`: PCM mono
 24 kHz em base64, buffer por trecho e uma conexão Live curta por commit. Cada
@@ -39,6 +42,11 @@ trecho é isolado: uma falha do Gemini não encerra o WebSocket nem a captura do
 microfone. `GEMINI_TIMEOUT_SECONDS` controla o limite por trecho (padrão 12 s) e
 `GEMINI_MAX_ATTEMPTS` o número de tentativas. `GET /api/asr/status` mostra o
 estado do Gemini sem expor segredos.
+
+Na captura ao vivo, títulos, manchetes e palavras-chave do roteiro são enviados
+como vocabulário contextual do Gemini (até 100 termos, atualizado durante a
+sessão). O alinhador também reconhece títulos únicos de outras páginas para
+trocar de página imediatamente; títulos ambíguos não provocam saltos.
 
 O alinhamento compara a fala ao roteiro e classifica continuidade, omissão, repetição, retomada, improviso e mudança de página/matéria, com confiança e estabilização. Eventos são persistidos e transmitidos como `alignment`. O VAD local mede pausas a partir do PCM e o servidor calcula PPM real (`ppm`), PPM de articulação (`articulationPpm`), duração e janelas temporais por trecho; as métricas são transmitidas como `speech_metrics` e anexadas aos eventos de fala. O acesso ao microfone requer HTTPS ou `localhost`.
 

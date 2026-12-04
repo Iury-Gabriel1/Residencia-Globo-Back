@@ -111,6 +111,56 @@ def model_label(model: str) -> str:
     return transcription_model_label(model)
 
 
+def transcription_vocabulary(state: dict[str, Any] | None) -> list[str]:
+    """Prioriza títulos e palavras-chave do roteiro para a transcrição Gemini."""
+    if not state:
+        return []
+    stories = state.get("editorialStories")
+    if not isinstance(stories, list) or not stories:
+        return []
+
+    active_story = min(
+        max(int(state.get("selectedStory", 0)), 0),
+        len(stories) - 1,
+    )
+    active_pages = stories[active_story].get("pages") or []
+    active_page = min(max(int(state.get("pageIndex", 0)), 0), max(0, len(active_pages) - 1))
+    story_order = [
+        active_story,
+        *(index for index in range(len(stories)) if index != active_story),
+    ]
+    vocabulary: list[str] = []
+    seen: set[str] = set()
+
+    def add_term(value: Any) -> None:
+        if not isinstance(value, str):
+            return
+        term = " ".join(value.split())
+        key = term.casefold()
+        if term and key not in seen and len(term) <= 100:
+            seen.add(key)
+            vocabulary.append(term)
+
+    for story_index in story_order:
+        story = stories[story_index]
+        add_term(story.get("headline"))
+        pages = story.get("pages") or []
+        page_order = list(range(len(pages)))
+        if story_index == active_story and active_page < len(pages):
+            page_order.remove(active_page)
+            page_order.insert(0, active_page)
+        for page_index in page_order:
+            page = pages[page_index]
+            add_term(page.get("title"))
+            keywords = page.get("keywords") or []
+            if isinstance(keywords, list):
+                for keyword in keywords:
+                    add_term(keyword)
+            if len(vocabulary) >= 100:
+                return vocabulary[:100]
+    return vocabulary[:100]
+
+
 allowed_origins = [
     origin.strip().rstrip("/")
     for origin in os.getenv("CORS_ORIGINS", DEFAULT_ORIGINS).split(",")
@@ -1047,7 +1097,19 @@ async def realtime_transcription_endpoint(
 
     audio_buffer = bytearray()
     status = asr_service.status_for(model)
+    vocabulary_refresh_at = 0.0
+    script_vocabulary: list[str] = []
     try:
+        try:
+            async with session_factory() as db:
+                script_vocabulary = transcription_vocabulary(await read_session(db, session_id))
+            vocabulary_refresh_at = event_loop.time() + 15.0
+        except Exception:
+            logger.exception(
+                "Falha ao carregar vocabulário editorial para a transcrição da sessão %s",
+                session_id,
+            )
+            vocabulary_refresh_at = event_loop.time() + 5.0
         await websocket.send_json(
             {
                 "type": "session.updated",
@@ -1182,10 +1244,24 @@ async def realtime_transcription_endpoint(
             )
             try:
                 if transcribe_pcm16_bytes is _DEFAULT_TRANSCRIBE_PCM16:
+                    if event_loop.time() >= vocabulary_refresh_at:
+                        try:
+                            async with session_factory() as db:
+                                script_vocabulary = transcription_vocabulary(
+                                    await read_session(db, session_id)
+                                )
+                            vocabulary_refresh_at = event_loop.time() + 15.0
+                        except Exception:
+                            logger.exception(
+                                "Falha ao atualizar vocabulário editorial da sessão %s",
+                                session_id,
+                            )
+                            vocabulary_refresh_at = event_loop.time() + 5.0
                     transcript = await asr_service.transcribe_pcm16(
                         audio_bytes,
                         REALTIME_AUDIO_SAMPLE_RATE,
                         model,
+                        custom_vocabulary=script_vocabulary,
                     )
                 else:
                     transcript = await run_in_threadpool(

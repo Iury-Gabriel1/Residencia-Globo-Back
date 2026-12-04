@@ -5,7 +5,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 import main
-from alignment import SessionAlignmentEngine, align_transcript, page_words
+from alignment import SessionAlignmentEngine, align_transcript, page_body_offset, page_words
 
 
 def _sample_stories() -> list[dict]:
@@ -121,6 +121,60 @@ def test_isolated_single_word_or_ambiguous_phrase_never_jumps_pages():
     assert ambiguous.confidence_level == "ambiguous"
     assert ambiguous.story_index == 0
     assert ambiguous.page_index == 0
+
+
+def test_speaking_another_page_title_switches_immediately_and_starts_at_its_body():
+    stories = _sample_stories()
+
+    result, should_apply, _ = SessionAlignmentEngine().process(
+        stories, 0, 0, 8, "Expansão"
+    )
+
+    assert result.intent == "page_change"
+    assert result.page_title_match is True
+    assert result.page_index == 1
+    assert result.cursor_word == page_body_offset(stories[0], stories[0]["pages"][1])
+    assert should_apply is True
+
+
+def test_duplicate_page_titles_are_not_used_as_automatic_jump_targets():
+    stories = _sample_stories()
+    stories[1]["pages"][0]["title"] = "Expansão"
+
+    result = align_transcript(stories, 0, 0, 8, "Expansão")
+
+    assert result.intent == "waiting"
+    assert result.page_index == 0
+
+
+def test_fuzzy_page_title_match_requires_two_stable_observations():
+    stories = _sample_stories()
+    engine = SessionAlignmentEngine()
+
+    first, first_applied, _ = engine.process(stories, 0, 0, 8, "Exansao")
+    second, second_applied, _ = engine.process(stories, 0, 0, 8, "Exansao")
+
+    assert first.page_title_match is True
+    assert first.confidence < 0.94
+    assert first_applied is False
+    assert second_applied is True
+    assert second.page_index == 1
+
+
+def test_transcription_vocabulary_prioritizes_active_page_and_limits_to_one_hundred():
+    stories = _sample_stories()
+    stories[0]["pages"][0]["keywords"] = ["prontuário eletrônico"]
+    stories[0]["pages"][1]["keywords"] = [f"termo {index}" for index in range(120)]
+
+    vocabulary = main.transcription_vocabulary({
+        "editorialStories": stories,
+        "selectedStory": 0,
+        "pageIndex": 1,
+    })
+
+    assert vocabulary[:3] == ["Saúde Digital", "Expansão", "termo 0"]
+    assert len(vocabulary) == 100
+    assert len(vocabulary) == len(set(vocabulary))
 
 
 def test_inline_improvisation_extracts_added_text_and_preserves_cursor():
