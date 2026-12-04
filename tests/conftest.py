@@ -7,9 +7,8 @@ from pathlib import Path
 import pytest
 
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///./test_teleprompter.db"
-# Tests inject transcription functions; real weights are exercised in dedicated ASR tests.
-os.environ["ASR_ENGINE"] = "faster-whisper"
-os.environ["ASR_PRELOAD"] = "0"
+# Tests inject transcription functions; the real Gemini path requires GEMINI_API_KEY.
+os.environ.setdefault("GEMINI_MODEL", "gemini-3.5-transcribe-live")
 
 from database import close_database
 

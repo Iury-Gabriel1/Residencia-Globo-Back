@@ -42,11 +42,7 @@ from database import (
 )
 from transcription import (
     MAX_PCM_DURATION_SECONDS,
-    MODEL_NAME,
-    NEMOTRON_MODEL_ID,
     SAMPLE_RATE as REALTIME_AUDIO_SAMPLE_RATE,
-    TRANSCRIPTION_MODELS,
-    preload_model,
     service as asr_service,
     transcribe_audio_bytes,
     transcribe_pcm16_bytes,
@@ -63,18 +59,56 @@ MAX_REALTIME_AUDIO_BYTES = REALTIME_AUDIO_SAMPLE_RATE * 2 * MAX_PCM_DURATION_SEC
 MAX_WS_MESSAGE_BYTES = 2 * 1024 * 1024
 MAX_CONNECTIONS_PER_SESSION = 12
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+# A rolagem só começa sozinha após uma correspondência contextual estável e
+# forte com o roteiro; ruído ou fala ambígua nunca liberam a leitura.
+AUTO_START_MIN_CONFIDENCE = min(
+    1.0, max(0.55, float(os.getenv("ALIGNMENT_AUTO_START_CONFIDENCE", "0.82")))
+)
+AUTO_START_MIN_MATCHED_WORDS = max(3, int(os.getenv("ALIGNMENT_AUTO_START_WORDS", "6")))
+AUTO_START_LOOKAHEAD_WORDS = max(5, int(os.getenv("ALIGNMENT_AUTO_START_LOOKAHEAD_WORDS", "25")))
+
+
+def should_auto_start_reading(
+    words: AlignmentResult,
+    *,
+    paused: bool,
+    manual_hold: bool,
+    should_apply: bool,
+    current_story: int | None = None,
+    current_cursor: int | None = None,
+) -> bool:
+    """Libera a rolagem automática apenas com correspondência forte e estável.
+
+    Ruído, fala curta, improviso ou baixa confiança nunca iniciam a leitura.
+    A correspondência precisa estar na matéria atual e próxima do ponto
+    confirmado, para que um trecho isolado de outra parte do roteiro não
+    dispare a rolagem. O controle manual do operador continua soberano.
+    """
+    if not (
+        should_apply
+        and paused
+        and not manual_hold
+        and words.intent
+        in {"continuation", "omission", "repetition", "page_change", "story_change"}
+        and words.confidence_level == "high"
+        and words.confidence >= AUTO_START_MIN_CONFIDENCE
+        and words.matched_words >= AUTO_START_MIN_MATCHED_WORDS
+    ):
+        return False
+    if current_story is not None and words.story_index != current_story:
+        return False
+    if (
+        current_cursor is not None
+        and words.cursor_word > current_cursor + AUTO_START_LOOKAHEAD_WORDS
+    ):
+        return False
+    return True
 logger = logging.getLogger("teleprompter")
 
 
 def model_label(model: str) -> str:
-    """Rótulo visível ao cliente; lê a configuração atual do processo."""
-    if model == "nemotron":
-        return NEMOTRON_MODEL_ID
-    if model == "gemini":
-        return os.getenv("GEMINI_MODEL", "gemini-3.5-transcribe-live").strip() or "gemini-3.5-transcribe-live"
-    if model not in TRANSCRIPTION_MODELS:
-        raise ValueError(f"Modelo de transcrição inválido: {model}.")
-    return f"faster-whisper:{MODEL_NAME}"
+    """Rótulo visível ao cliente; o único provedor suportado é o Gemini."""
+    return transcription_model_label(model)
 
 
 allowed_origins = [
@@ -94,7 +128,6 @@ voice_detectors: dict[str, VoiceActivityDetector] = defaultdict(VoiceActivityDet
 segment_results: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
 segment_sequences: dict[str, deque[str]] = defaultdict(lambda: deque(maxlen=250))
 pending_event_recovery: dict[str, list[dict[str, Any]]] = defaultdict(list)
-model_warmup_task: asyncio.Task[None] | None = None
 background_tasks: set[asyncio.Task[Any]] = set()
 
 
@@ -195,23 +228,10 @@ class ResumeRequest(BaseModel):
     force: bool = False
 
 
-async def warm_transcription_model() -> None:
-    """Aquecimento opcional; nunca bloqueia a disponibilidade da API."""
-    try:
-        await run_in_threadpool(preload_model)
-    except Exception:
-        logger.exception("Falha ao aquecer o modelo de transcrição.")
-
-
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global model_warmup_task
     await init_database()
-    if os.getenv("ASR_PRELOAD", "0").strip().lower() in {"1", "true", "yes"}:
-        model_warmup_task = asyncio.create_task(warm_transcription_model())
     yield
-    if model_warmup_task is not None and not model_warmup_task.done():
-        model_warmup_task.cancel()
     for session_id in list(connections):
         for socket in list(connections[session_id]):
             try:
@@ -632,26 +652,6 @@ async def _persist_speech_event(
     return record
 
 
-async def _build_initial_prompt(session_id: str) -> str | None:
-    try:
-        async with session_factory() as db:
-            current = await read_session(db, session_id)
-        if not current or not current.get("editorialStories"):
-            return None
-        stories = current["editorialStories"]
-        story_index = min(current["selectedStory"], len(stories) - 1)
-        pages = stories[story_index].get("pages") or []
-        if not pages:
-            return None
-        page_index = min(current["pageIndex"], len(pages) - 1)
-        page = pages[page_index]
-        tail = " ".join(session_engines[session_id].recent_tail_raw[-8:])
-        snippet = " ".join(filter(None, [stories[story_index].get("headline", ""), page.get("text", ""), page.get("secondary", "")]))
-        return f"{tail} {snippet}".strip()[:240] or None
-    except Exception:
-        return None
-
-
 def _serialize_speech_event(record: SpeechEventRecord, chronological_index: int | None = None) -> dict[str, Any]:
     metrics = record.metrics or {}
     payload: dict[str, Any] = {
@@ -766,6 +766,20 @@ async def apply_speech_alignment(
             alignment_trackers[session_id] = engine.tracker
             manual_hold = bool(current.get("operatorOverride"))
             should_apply = should_apply_engine and not manual_hold
+
+            # Auto-start da leitura: apenas após uma correspondência contextual
+            # estável, de alta confiança e com várias palavras do roteiro. O
+            # override manual do operador continua soberano.
+            auto_started = should_auto_start_reading(
+                words,
+                paused=bool(current.get("paused")),
+                manual_hold=manual_hold,
+                should_apply=should_apply,
+                current_story=story_index,
+                current_cursor=current_cursor,
+            )
+            if auto_started:
+                current["paused"] = False
 
             target_story = current["editorialStories"][words.story_index]
             target_pages = target_story["pages"]
@@ -906,6 +920,7 @@ async def apply_speech_alignment(
     event["transcript"] = transcript[:1800]
     event["applied"] = should_apply
     event["manualHold"] = manual_hold
+    event["autoStarted"] = auto_started
     event["originalText"] = original_text
     event["spokenText"] = (words.improvised_text or transcript)[:1800]
     event["positionPercent"] = position_percent
@@ -955,7 +970,7 @@ async def asr_status() -> dict[str, Any]:
 
 @app.post("/api/transcriptions")
 async def transcribe_audio(
-    audio: UploadFile = File(...), model: str = Form("whisper")
+    audio: UploadFile = File(...), model: str = Form("gemini")
 ) -> dict[str, str]:
     try:
         model = asr_service.resolve_model(model)
@@ -981,7 +996,7 @@ async def transcribe_audio(
         logger.exception("Falha na transcrição do arquivo %s", filename)
         raise HTTPException(
             status_code=503,
-            detail="O modelo local de transcrição não conseguiu processar o áudio.",
+            detail="O serviço Gemini não conseguiu processar o áudio.",
         ) from error
 
     return {"text": text, "model": model_label(model)}
@@ -989,7 +1004,7 @@ async def transcribe_audio(
 
 @app.websocket("/ws/{session_id}/transcription")
 async def realtime_transcription_endpoint(
-    websocket: WebSocket, session_id: str, model: str = "whisper"
+    websocket: WebSocket, session_id: str, model: str = "gemini"
 ) -> None:
     if not SESSION_ID_RE.fullmatch(session_id) or not origin_allowed(websocket):
         await websocket.close(code=1008, reason="Origem ou sessão não permitida.")
@@ -998,31 +1013,35 @@ async def realtime_transcription_endpoint(
     try:
         model = asr_service.resolve_model(model)
     except ValueError:
-        await websocket.send_json({"type": "error", "message": "Modelo de transcrição inválido."})
+        await websocket.send_json({
+            "type": "error",
+            "code": "invalid_model",
+            "fatal": True,
+            "message": "Modelo de transcrição inválido.",
+        })
         await websocket.close(code=1008, reason="Modelo de transcrição inválido.")
         return
-    # Injeção de transcrição (testes/integrações) usa o caminho em lotes, sem carregar pesos.
-    buffered_transcription = (
-        model == "whisper" or transcribe_pcm16_bytes is not _DEFAULT_TRANSCRIBE_PCM16
-    )
     event_loop = asyncio.get_running_loop()
     delta_handler = websocket_delta_forwarder(websocket, event_loop)
     try:
-        await asr_service.start_stream(
-            session_id,
-            delta_handler,
-            model=model,
-            open_model_stream=not buffered_transcription,
-        )
+        await asr_service.start_stream(session_id, delta_handler, model=model)
     except ValueError:
-        await websocket.send_json({"type": "error", "message": "Já existe um acompanhamento de áudio nesta sessão."})
-        await websocket.close(code=1008, reason="Sessão de áudio já ativa.")
+        await websocket.send_json({
+            "type": "error",
+            "code": "invalid_model",
+            "fatal": True,
+            "message": "Modelo de transcrição inválido.",
+        })
+        await websocket.close(code=1008, reason="Modelo de transcrição inválido.")
         return
     except Exception as error:
         logger.exception("Falha ao iniciar streaming de ASR na sessão %s", session_id)
-        await websocket.send_json(
-            {"type": "error", "message": f"Não foi possível iniciar o reconhecimento de voz: {error}"[:500]}
-        )
+        await websocket.send_json({
+            "type": "error",
+            "code": "asr_unavailable",
+            "fatal": True,
+            "message": f"Não foi possível iniciar o reconhecimento de voz: {error}"[:500],
+        })
         await websocket.close(code=1011, reason="ASR indisponível.")
         return
 
@@ -1114,12 +1133,6 @@ async def realtime_transcription_endpoint(
                 ):
                     await websocket.send_json({"type": "error", "message": "Tamanho do bloco de áudio inválido."})
                     continue
-                if not buffered_transcription:
-                    try:
-                        await asr_service.append_audio(session_id, audio_bytes, REALTIME_AUDIO_SAMPLE_RATE)
-                    except Exception:
-                        await websocket.send_json({"type": "error", "message": "Falha ao processar o bloco de áudio."})
-                        continue
                 audio_buffer.extend(audio_bytes)
                 voice_detectors[session_id].feed(audio_bytes)
                 continue
@@ -1164,34 +1177,31 @@ async def realtime_transcription_endpoint(
                 {
                     "type": "transcription.started",
                     "item_id": item_id,
-                    "message": "Transcrevendo localmente; o primeiro trecho pode demorar enquanto o modelo inicia.",
+                    "message": "Transcrevendo com Gemini. O microfone permanece ativo.",
                 }
             )
             try:
-                if model == "nemotron" and not buffered_transcription:
-                    transcript = await asr_service.finalize_stream(session_id)
-                    await asr_service.start_stream(session_id, delta_handler, model="nemotron")
+                if transcribe_pcm16_bytes is _DEFAULT_TRANSCRIBE_PCM16:
+                    transcript = await asr_service.transcribe_pcm16(
+                        audio_bytes,
+                        REALTIME_AUDIO_SAMPLE_RATE,
+                        model,
+                    )
                 else:
-                    try:
-                        if transcribe_pcm16_bytes is _DEFAULT_TRANSCRIBE_PCM16:
-                            prompt_hint = await _build_initial_prompt(session_id)
-                            transcript = await asr_service.transcribe_pcm16(
-                                audio_bytes,
-                                REALTIME_AUDIO_SAMPLE_RATE,
-                                model,
-                                initial_prompt=prompt_hint,
-                            )
-                        else:
-                            transcript = await run_in_threadpool(
-                                transcribe_pcm16_bytes, audio_bytes, REALTIME_AUDIO_SAMPLE_RATE, model
-                            )
-                    finally:
-                        # Mantém o stream ativo para aceitar o próximo trecho.
-                        await asr_service.cancel_stream(session_id, keep_buffer=True)
+                    transcript = await run_in_threadpool(
+                        transcribe_pcm16_bytes, audio_bytes, REALTIME_AUDIO_SAMPLE_RATE, model
+                    )
             except Exception:
+                # Falha isolada de um trecho: a captura e o WebSocket continuam.
                 logger.exception("Falha na transcrição ao vivo da sessão %s", session_id)
-                await websocket.send_json({"type": "error", "message": "Não foi possível transcrever este trecho de áudio."})
-                break
+                transcript = ""
+                await websocket.send_json({
+                    "type": "error",
+                    "code": "transcription_failed",
+                    "fatal": False,
+                    "item_id": item_id,
+                    "message": "Não foi possível transcrever este trecho. O microfone continua ativo.",
+                })
             if transcript:
                 await websocket.send_json(
                     {
@@ -1242,7 +1252,12 @@ async def realtime_transcription_endpoint(
     except Exception:
         logger.exception("Falha no WebSocket de transcrição da sessão %s", session_id)
         if websocket.client_state == WebSocketState.CONNECTED:
-            await websocket.send_json({"type": "error", "message": "Falha no serviço local de transcrição."})
+            await websocket.send_json({
+                "type": "error",
+                "code": "transcription_service_failed",
+                "fatal": True,
+                "message": "Falha no serviço de transcrição.",
+            })
     finally:
         await asr_service.cancel_stream(session_id)
         if websocket.client_state == WebSocketState.CONNECTED:
@@ -1472,8 +1487,10 @@ async def import_rundown(session_id: str, rundown: RundownImport) -> dict[str, A
             current_data["selectedStory"] = 0
             current_data["pageIndex"] = 0
             current_data["scrollPosition"] = 0.0
+            # Um novo espelho arma o acompanhamento automático: a leitura começa
+            # pausada e só sai da pausa com uma correspondência contextual forte.
             current_data["paused"] = True
-            current_data["operatorOverride"] = True
+            current_data["operatorOverride"] = False
             state = SessionState.model_validate(current_data)
             saved_state = await save_session(db, session_id, state)
         await broadcast(

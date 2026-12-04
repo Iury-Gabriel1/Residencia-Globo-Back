@@ -1,13 +1,13 @@
 ﻿from pathlib import Path
 
 from fastapi.testclient import TestClient
-import pytest
 
 import main
 import transcription
+from transcription.audio_processor import decode_audio_bytes, write_wav
 
 
-def test_transcribe_audio_uses_local_model(monkeypatch):
+def test_transcribe_audio_uses_gemini(monkeypatch):
     received: dict[str, object] = {}
 
     def fake_transcribe(contents: bytes, suffix: str, model: str) -> str:
@@ -16,8 +16,8 @@ def test_transcribe_audio_uses_local_model(monkeypatch):
         received["model"] = model
         return "Texto reconhecido."
 
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-test")
     monkeypatch.setattr(main, "transcribe_audio_bytes", fake_transcribe)
-    monkeypatch.setattr(main, "MODEL_NAME", "test-model")
     with TestClient(main.app) as client:
         response = client.post(
             "/api/transcriptions",
@@ -25,33 +25,30 @@ def test_transcribe_audio_uses_local_model(monkeypatch):
         )
 
     assert response.status_code == 200
-    assert response.json() == {
-        "text": "Texto reconhecido.",
-        "model": "faster-whisper:test-model",
-    }
+    assert response.json() == {"text": "Texto reconhecido.", "model": "gemini-test"}
     assert received == {
         "contents": b"audio-content",
         "suffix": ".wav",
-        "model": "whisper",
+        "model": "gemini",
     }
 
 
-def test_transcribe_audio_accepts_nemotron_selection(monkeypatch):
+def test_transcribe_audio_accepts_explicit_gemini(monkeypatch):
     received: list[str] = []
     monkeypatch.setattr(
-        main, "transcribe_audio_bytes",
-        lambda _contents, _suffix, model: received.append(model) or "Texto Nemotron.",
+        main,
+        "transcribe_audio_bytes",
+        lambda _contents, _suffix, model: received.append(model) or "Texto Gemini.",
     )
     with TestClient(main.app) as client:
         response = client.post(
             "/api/transcriptions",
             files={"audio": ("gravacao.wav", b"audio-content", "audio/wav")},
-            data={"model": "nemotron"},
+            data={"model": "gemini"},
         )
 
     assert response.status_code == 200
-    assert response.json() == {"text": "Texto Nemotron.", "model": main.NEMOTRON_MODEL_ID}
-    assert received == ["nemotron"]
+    assert received == ["gemini"]
 
 
 def test_transcribe_audio_rejects_unknown_model():
@@ -68,7 +65,7 @@ def test_transcribe_audio_rejects_unknown_model():
 
 def test_transcription_is_independent_of_openai_api_key(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setattr(main, "transcribe_audio_bytes", lambda *_args: "Texto local.")
+    monkeypatch.setattr(main, "transcribe_audio_bytes", lambda *_args: "Texto Gemini.")
     with TestClient(main.app) as client:
         response = client.post(
             "/api/transcriptions",
@@ -76,7 +73,7 @@ def test_transcription_is_independent_of_openai_api_key(monkeypatch):
         )
 
     assert response.status_code == 200
-    assert response.json()["text"] == "Texto local."
+    assert response.json()["text"] == "Texto Gemini."
 
 
 def test_transcription_rejects_unsupported_audio_format():
@@ -105,20 +102,19 @@ def test_transcription_rejects_audio_over_25_mb():
     assert response.status_code == 413
 
 
-def test_realtime_transcription_processes_pcm_locally(monkeypatch):
+def test_realtime_transcription_defaults_to_gemini(monkeypatch):
     received: list[bytes] = []
 
     def fake_transcribe(contents: bytes, sample_rate: int, model: str) -> str:
         received.append(contents)
         assert sample_rate == transcription.SAMPLE_RATE
-        assert model == "nemotron"
+        assert model == "gemini"
         return "Texto reconhecido ao vivo."
 
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-test")
     monkeypatch.setattr(main, "transcribe_pcm16_bytes", fake_transcribe)
     with TestClient(main.app) as client:
-        with client.websocket_connect(
-            "/ws/integration-test/transcription?model=nemotron"
-        ) as websocket:
+        with client.websocket_connect("/ws/integration-test/transcription") as websocket:
             ready = websocket.receive_json()
             websocket.send_json(
                 {"type": "input_audio_buffer.append", "audio": "AQACAAMA"}
@@ -130,7 +126,8 @@ def test_realtime_transcription_processes_pcm_locally(monkeypatch):
             completed = websocket.receive_json()
 
     assert ready["type"] == "session.updated"
-    assert ready["model"] == main.NEMOTRON_MODEL_ID
+    assert ready["model"] == "gemini-test"
+    assert ready["engine"] == "gemini"
     assert committed["type"] == "input_audio_buffer.committed"
     assert started["type"] == "transcription.started"
     assert delta == {
@@ -146,30 +143,42 @@ def test_realtime_transcription_processes_pcm_locally(monkeypatch):
     assert received == [b"\x01\x00\x02\x00\x03\x00"]
 
 
-def test_pcm_audio_is_decodable_by_faster_whisper_audio_backend(monkeypatch):
-    from faster_whisper.audio import decode_audio
+def test_pcm_audio_is_decodable_by_pyav(tmp_path: Path):
+    pcm16 = b"\x00\x00" * 2_400  # 100 ms de silêncio a 24 kHz
+    path = tmp_path / "audio.wav"
+    write_wav(path, pcm16, transcription.SAMPLE_RATE)
 
-    decoded_samples: list[int] = []
-
-    def decode_written_wav(path: str | Path, model: str) -> str:
-        assert model == "whisper"
-        decoded_samples.extend(decode_audio(str(path), sampling_rate=24_000).tolist())
-        return "decoded"
-
-    monkeypatch.setattr(transcription, "transcribe_live_audio", decode_written_wav)
-    result = transcription.transcribe_pcm16_bytes(b"\x00\x00" * 2_400)
-
-    assert result == "decoded"
-    assert len(decoded_samples) == 2_400
-
-
-def test_nemotron_reports_git_lfs_pointer_weights(monkeypatch, tmp_path):
-    model_path = tmp_path / "nemotron"
-    model_path.mkdir()
-    (model_path / "model.safetensors").write_text(
-        "version https://git-lfs.github.com/spec/v1\n"
+    decoded = decode_audio_bytes(
+        path.read_bytes(), ".wav", transcription.SAMPLE_RATE
     )
-    monkeypatch.setattr(transcription, "NEMOTRON_MODEL_PATH", model_path)
 
-    with pytest.raises(RuntimeError, match="ponteiros do Git LFS"):
-        transcription._get_nemotron_model()
+    assert len(decoded) == len(pcm16)
+    assert len(decoded) % 2 == 0
+
+
+def test_long_file_is_transcribed_in_bounded_chunks(monkeypatch, tmp_path: Path):
+    import asyncio
+
+    pcm16 = b"\x00\x00" * (transcription.SAMPLE_RATE * 45)  # 45 s de silêncio
+    path = tmp_path / "long.wav"
+    write_wav(path, pcm16, transcription.SAMPLE_RATE)
+    chunk_sizes: list[int] = []
+
+    async def fake_ready() -> None:
+        return None
+
+    async def fake_samples(samples, sample_rate, **_kwargs) -> str:
+        chunk_sizes.append(len(samples) / 2 / sample_rate)
+        assert sample_rate == transcription.SAMPLE_RATE
+        return "trecho"
+
+    monkeypatch.setattr(transcription.service._gemini, "ensure_ready", fake_ready)
+    monkeypatch.setattr(transcription.service._gemini, "transcribe_samples", fake_samples)
+
+    text = asyncio.run(
+        transcription.service.transcribe_file(path.read_bytes(), ".wav")
+    )
+
+    assert text == "trecho trecho trecho"
+    assert len(chunk_sizes) == 3
+    assert all(seconds <= transcription.transcription_service.FILE_CHUNK_SECONDS for seconds in chunk_sizes)

@@ -263,7 +263,7 @@ def test_vad_state_stops_and_resumes_scroll_without_overriding_operator():
         assert client.post("/api/sessions/vad-sync/rundown", json={"stories": stories}).status_code == 200
         with client.websocket_connect("/ws/vad-sync") as monitor:
             monitor.receive_json()
-            with client.websocket_connect("/ws/vad-sync/transcription?model=whisper") as transcriber:
+            with client.websocket_connect("/ws/vad-sync/transcription") as transcriber:
                 assert transcriber.receive_json()["type"] == "session.updated"
                 main.latest_speech_metrics["vad-sync"] = {
                     "words": 10, "durationMs": 4000, "pauseMs": 0,

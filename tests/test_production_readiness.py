@@ -2,15 +2,13 @@ import base64
 import json
 from pathlib import Path
 
-import faster_whisper
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import main
 from alignment import AlignmentResult, AlignmentTracker, align_transcript, normalize_words, page_words
-from transcription.faster_whisper_engine import FasterWhisperEngine
-from transcription.nemotron_engine import NemotronEngine
+from transcription.gemini_engine import GeminiEngine
 
 
 RUNDOWN_PATH = Path(__file__).parents[2] / "Residencia-Globo-Front/src/data/stories.json"
@@ -33,7 +31,7 @@ def test_health_and_asr_status_are_observable_without_secrets(monkeypatch):
     assert health["database"] == "ok"
     assert health["asr"]["engine"]
     assert status_response.status_code == 200
-    assert {engine["name"] for engine in status["engines"]} >= {"nemotron", "faster-whisper"}
+    assert {engine["name"] for engine in status["engines"]} == {"gemini"}
     assert "secret-de-teste-nao-expor" not in status_response.text
     for engine in status["engines"]:
         assert isinstance(engine["model"], str)
@@ -206,32 +204,27 @@ def test_alignment_tracker_requires_stability_for_jumps():
     assert tracker.should_apply(candidate) is False
 
 
-def test_fallback_engine_actually_loads_model_instance(monkeypatch):
-    class FakeWhisperModel:
-        def __init__(self, name: str, **_kwargs):
-            self.name = name
-
-    monkeypatch.setattr(faster_whisper, "WhisperModel", FakeWhisperModel)
-
-    engine = FasterWhisperEngine()
-    engine.ensure_ready_sync()
-
-    status = engine.status()
-    assert status.state == "ready"
-    assert status.available is True
-    assert status.model == engine._model_id
-    assert engine._model is not None
-    assert not isinstance(engine._model, str)
-
-
-def test_nemotron_status_is_json_serializable():
-    engine = NemotronEngine()
+def test_gemini_status_is_json_serializable_without_secrets():
+    engine = GeminiEngine()
     payload = engine.status().as_dict()
 
-    assert payload["name"] == "nemotron"
-    assert payload["model"] == engine._path
-    assert isinstance(payload["model"], str)
+    assert payload["name"] == "gemini"
+    assert payload["model"] == "gemini-3.5-transcribe-live"
+    assert payload["sampleRate"] == 16_000
     assert json.loads(json.dumps(payload)) == payload
+    assert "GEMINI_API_KEY" not in json.dumps(payload)
+
+
+def test_gemini_without_api_key_is_unavailable_but_does_not_crash(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    engine = GeminiEngine()
+
+    status = engine.status()
+    assert status.available is False
+
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        engine.ensure_ready_sync()
+    assert engine.status().state == "error"
 
 
 def test_invalid_session_ids_payloads_and_commands_are_rejected():

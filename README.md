@@ -26,19 +26,23 @@ No Windows PowerShell, ative o ambiente com `.venv\Scripts\Activate.ps1`. Para r
 
 O backend cria as tabelas ao iniciar. Configure `DATABASE_URL` para outro endereço PostgreSQL em produção; codifique caracteres especiais da senha conforme URL encoding. Proteja o arquivo `.env` e não reutilize as credenciais de desenvolvimento em produção.
 
-O ASR é modular. `ASR_ENGINE=auto` usa o Nemotron 3.5 ASR 0.6B quando os pesos locais estão completos e cai para faster-whisper quando não estão. O fallback processa arquivos localmente com CTranslate2/CPU (`int8`) e baixa os pesos na primeira execução. Nenhuma chave de API é necessária. O endpoint de arquivos aceita MP3, MP4, MPEG, MPGA, M4A, WAV e WEBM de até 25 MB.
+O único provedor de reconhecimento de voz é o Gemini Live
+(`gemini-3.5-transcribe-live`). Configure `GEMINI_API_KEY` somente no ambiente
+seguro do backend. Sem a chave, o endpoint de transcrição responde com erro
+observável e as sessões de edição continuam funcionando. O endpoint de arquivos
+aceita MP3, MP4, MPEG, MPGA, M4A, WAV e WEBM de até 25 MB; o áudio é decodificado
+localmente com PyAV antes de ser enviado ao Gemini.
 
-Para migrar o ASR ao Gemini, configure `GEMINI_API_KEY` e
-`GEMINI_MODEL=gemini-3.5-transcribe-live` somente no ambiente seguro do backend
-e selecione `ASR_ENGINE=gemini`. Sem a chave, o serviço mantém o fallback local
-e não envia áudio ao Google. `GEMINI_TIMEOUT_SECONDS` controla o limite da sessão
-Live; o padrão é 30 segundos.
-
-O caminho preferido para streaming é o WebSocket `/ws/{session_id}/transcription?model=nemotron`: PCM mono 24 kHz em base64, janelas cache-aware de 80/320/560/1120 ms e tokens parciais reais via `TextIteratorStreamer`. O seletor `model=whisper` mantém o caminho em lotes. `GET /api/asr/status` mostra o estado de cada engine sem carregar pesos. O Nemotron requer `transformers>=5.13`, `torch` e os pesos locais (5,27 GiB) ou acesso ao Hugging Face; em Railway sem GPU, mantenha o fallback.
+A transcrição ao vivo usa o WebSocket `/ws/{session_id}/transcription`: PCM mono
+24 kHz em base64, buffer por trecho e uma conexão Live curta por commit. Cada
+trecho é isolado: uma falha do Gemini não encerra o WebSocket nem a captura do
+microfone. `GEMINI_TIMEOUT_SECONDS` controla o limite por trecho (padrão 12 s) e
+`GEMINI_MAX_ATTEMPTS` o número de tentativas. `GET /api/asr/status` mostra o
+estado do Gemini sem expor segredos.
 
 O alinhamento compara a fala ao roteiro e classifica continuidade, omissão, repetição, retomada, improviso e mudança de página/matéria, com confiança e estabilização. Eventos são persistidos e transmitidos como `alignment`. O VAD local mede pausas a partir do PCM e o servidor calcula PPM real (`ppm`), PPM de articulação (`articulationPpm`), duração e janelas temporais por trecho; as métricas são transmitidas como `speech_metrics` e anexadas aos eventos de fala. O acesso ao microfone requer HTTPS ou `localhost`.
 
-O controle manual é soberano: com `operatorOverride` ativo, a fala não desloca página, matéria ou posição. A retomada automática só volta após confirmação explícita do operador (comando `resume_ai` ou `POST /api/sessions/{session_id}/resume-ai`).
+O controle manual é soberano: com `operatorOverride` ativo, a fala não desloca página, matéria ou posição. Quando a sessão está apenas pausada, a rolagem só começa sozinha após uma correspondência contextual estável, de alta confiança, com pelo menos 6 palavras do roteiro e próxima do ponto confirmado (`ALIGNMENT_AUTO_START_CONFIDENCE`, `ALIGNMENT_AUTO_START_WORDS` e `ALIGNMENT_AUTO_START_LOOKAHEAD_WORDS`). Ruído, fala curta e improvisos não iniciam a leitura. A retomada explícita continua disponível pelo comando `resume_ai` ou `POST /api/sessions/{session_id}/resume-ai`.
 
 ## API e WebSocket
 
@@ -47,7 +51,7 @@ O controle manual é soberano: com `operatorOverride` ativo, a fala não desloca
 - Estado persistido: `GET /api/sessions/{session_id}/state`
 - Atualizar estado: `POST /api/sessions/{session_id}/state`, corpo `{"state": {...}}`
 - Importar espelho: `POST /api/sessions/{session_id}/rundown`, corpo `{"stories": [...]}`. Valida o roteiro, preserva a ordem e os campos editoriais, persiste matérias/páginas e transmite a atualização aos clientes conectados.
-- Transcrever áudio: `POST /api/transcriptions`, formulário multipart com os campos `audio` e `model` (`whisper` ou `nemotron`); retorna `{"text": "...", "model": "..."}`.
+- Transcrever áudio: `POST /api/transcriptions`, formulário multipart com o campo `audio` (o campo opcional `model` só aceita `gemini`); retorna `{"text": "...", "model": "..."}`.
 - Estado do ASR: `GET /api/asr/status`
 - Eventos recentes: `GET /api/sessions/{session_id}/events?limit=50` (cada evento inclui `metrics` com PPM, pausa e timestamps)
 - Histórico paginado para auditoria: `GET /api/sessions/{session_id}/history?limit=1000&offset=0`
@@ -78,11 +82,11 @@ O formato dos roteiros e páginas pode ser visto em `../Residencia-Globo-Front/s
 python -m pytest
 ```
 
-Os testes cobrem saúde do banco, importação e persistência do espelho, comandos WebSocket, dois clientes com edição ao vivo e reconexão, dedupe/conflict por revisão, serialização de status e alinhamento. O teste real do Nemotron é separado por exigir os pesos locais:
-
-```bash
-RUN_NEMOTRON_REAL_TEST=1 python -m pytest tests/test_nemotron_real_streaming.py
-```
+Os testes cobrem saúde do banco, importação e persistência do espelho, comandos
+WebSocket, dois clientes com edição ao vivo e reconexão, dedupe/conflict por
+revisão, resolução Gemini-only, isolamento de falhas por trecho, gating do
+auto-start e alinhamento. Testes com áudio real do Gemini exigem
+`GEMINI_API_KEY`, rede e microfone humano; eles não rodam no CI.
 
 ## Operação em computadores diferentes
 
@@ -100,4 +104,4 @@ O produto não requer conexão nem autenticação em sistemas editoriais externo
 
 ## Deploy no Railway
 
-O arquivo `railway.json` define o start command e o health check `/api/health`. Crie um projeto isolado, adicione PostgreSQL e configure `DATABASE_URL`, `CORS_ORIGINS` com as origens reais e `ASR_ENGINE=faster-whisper` enquanto os pesos do Nemotron não estiverem incluídos no ambiente. Não use os projetos `callmed` ou `pleasing-peace`.
+O arquivo `railway.json` define o start command e o health check `/api/health`. Crie um projeto isolado, adicione PostgreSQL e configure `DATABASE_URL`, `CORS_ORIGINS` com as origens reais e `GEMINI_API_KEY` como segredo do ambiente. Não use os projetos `callmed` ou `pleasing-peace`.

@@ -6,6 +6,5 @@ asyncpg>=0.29,<1.0
 aiosqlite>=0.20,<1.0
 python-dotenv>=1.0,<2.0
 python-multipart>=0.0.9,<1.0
-faster-whisper>=1.1,<2.0
 av>=11,<19
 google-genai>=1.62,<2.0

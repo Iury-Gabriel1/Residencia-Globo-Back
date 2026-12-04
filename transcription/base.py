@@ -1,15 +1,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
-from typing import Callable
-
-_NOOP: Callable[[str], None] = lambda _: None
+from dataclasses import dataclass
+from typing import Any, Callable
 
 
 @dataclass(frozen=True)
 class EngineStatus:
-    """Estado observável de um mecanismo de reconhecimento de voz."""
+    """Estado observável do mecanismo de reconhecimento de voz."""
 
     name: str
     model: str
@@ -33,13 +31,11 @@ class EngineStatus:
         }
 
 
-@dataclass
-class StreamCallbacks:
-    on_delta: Callable[[str], None] = field(default_factory=lambda: _NOOP)
+PartialHandler = Callable[[str], Any]
 
 
 class TranscriptionEngine(ABC):
-    """Abstração estável para mecanismos de ASR (Nemotron, faster-whisper, etc.)."""
+    """Abstração do único provedor de ASR do produto (Gemini Live)."""
 
     name = "base"
 
@@ -51,14 +47,20 @@ class TranscriptionEngine(ABC):
 
     @abstractmethod
     async def ensure_ready(self) -> None:
-        """Carrega o modelo de forma preguiçosa, nunca no import do módulo."""
+        """Prepara o cliente de forma preguiçosa, nunca no import do módulo."""
 
     def ensure_ready_sync(self) -> None:
         """Variante síncrona usada por wrappers em threadpool."""
         raise NotImplementedError
 
     @abstractmethod
-    async def transcribe_samples(self, samples: bytes, sample_rate: int) -> str:
+    async def transcribe_samples(
+        self,
+        samples: Any,
+        sample_rate: int,
+        initial_prompt: str | None = None,
+        on_partial: PartialHandler | None = None,
+    ) -> str:
         """Transcreve PCM16 mono. Deve aceitar qualquer taxa de amostragem suportada."""
 
     @abstractmethod

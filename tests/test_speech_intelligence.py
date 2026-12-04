@@ -18,11 +18,15 @@ def load_rundown() -> list[dict]:
     return json.loads(RUNDOWN_PATH.read_text(encoding="utf-8"))
 
 
-def test_auto_engine_resolves_without_loading_models(monkeypatch):
-    monkeypatch.setattr(main.asr_service, "configured", "faster-whisper")
-    assert main.asr_service.resolve_model("auto") == "whisper"
-    monkeypatch.setattr(main.asr_service, "configured", "nemotron")
-    assert main.asr_service.resolve_model("auto") == "nemotron"
+def test_engine_resolution_is_gemini_only():
+    assert main.asr_service.resolve_model("auto") == "gemini"
+    assert main.asr_service.resolve_model("gemini") == "gemini"
+    assert main.asr_service.resolve_model(None) == "gemini"
+    assert main.asr_service.resolve_model("") == "gemini"
+    with pytest.raises(ValueError):
+        main.asr_service.resolve_model("whisper")
+    with pytest.raises(ValueError):
+        main.asr_service.resolve_model("nemotron")
 
 
 def test_gemini_engine_is_visible_but_requires_api_key(monkeypatch):
@@ -32,18 +36,6 @@ def test_gemini_engine_is_visible_but_requires_api_key(monkeypatch):
     status = gemini.status()
     assert status.name == "gemini"
     assert status.available is False
-
-
-def test_gemini_failure_falls_back_to_faster_whisper(monkeypatch):
-    def gemini_failure():
-        raise RuntimeError("chave inválida")
-
-    monkeypatch.setattr(main.asr_service._gemini, "ensure_ready_sync", gemini_failure)
-    monkeypatch.setattr(main.asr_service._fallback, "ensure_ready_sync", lambda: None)
-
-    engine = main.asr_service._ensure_engine("gemini")
-
-    assert engine is main.asr_service._fallback
 
 
 def test_ppm_uses_real_duration_and_pause():
@@ -75,7 +67,7 @@ def test_transcription_websocket_accepts_multiple_commits(monkeypatch):
 
     monkeypatch.setattr(main, "transcribe_pcm16_bytes", fake_transcribe)
     with TestClient(main.app) as client:
-        with client.websocket_connect("/ws/multi-commit/transcription?model=whisper") as websocket:
+        with client.websocket_connect("/ws/multi-commit/transcription") as websocket:
             assert websocket.receive_json()["type"] == "session.updated"
             results = []
             for _ in range(2):
@@ -104,7 +96,7 @@ def test_realtime_segment_id_deduplicates_replayed_commit(monkeypatch):
 
     monkeypatch.setattr(main, "transcribe_pcm16_bytes", fake_transcribe)
     with TestClient(main.app) as client:
-        with client.websocket_connect("/ws/dedup-transcription/transcription?model=whisper") as websocket:
+        with client.websocket_connect("/ws/dedup-transcription/transcription") as websocket:
             websocket.receive_json()
             websocket.send_json({"type": "ping", "timestamp": "2026-12-01T23:00:00Z"})
             pong = websocket.receive_json()
