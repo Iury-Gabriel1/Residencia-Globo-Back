@@ -19,6 +19,7 @@ class VoiceActivityDetector:
     max_pause_ms: int = 30_000
 
     speaking: bool = False
+    had_speech: bool = False
     pending_silence_ms: float = 0.0
     last_pause_ms: float = 0.0
 
@@ -29,6 +30,7 @@ class VoiceActivityDetector:
             return self.speaking
         rms, duration_ms = level
         if rms >= self.threshold:
+            self.had_speech = True
             if not self.speaking:
                 if self.pending_silence_ms >= self.min_silence_ms:
                     self.last_pause_ms = min(self.max_pause_ms, self.pending_silence_ms)
@@ -43,9 +45,10 @@ class VoiceActivityDetector:
 
     def commit(self) -> tuple[bool, float]:
         """Fecha o trecho atual e devolve (houve_fala, pausa_antes_da_fala_ms)."""
-        speaking = self.speaking or self.last_pause_ms > 0 or self.pending_silence_ms == 0.0
-        pause = self.last_pause_ms
+        speaking = self.speaking or self.had_speech
+        pause = self.last_pause_ms if speaking else self.pending_silence_ms
         self.speaking = False
+        self.had_speech = False
         self.pending_silence_ms = 0.0
         self.last_pause_ms = 0.0
         return speaking, pause

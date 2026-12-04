@@ -49,7 +49,12 @@ class StreamingManager:
     ) -> None:
         async with self._lock:
             if session_id in self._active:
-                raise ValueError("Já existe um acompanhamento de áudio nesta sessão.")
+                previous = self._active.pop(session_id)
+                if previous.stream is not None:
+                    try:
+                        previous.stream.close()
+                    except Exception:
+                        logger.exception("Falha ao encerrar stream anterior durante reconexão")
             engine = engine or self.engine
             active = ActiveStream(engine_name=engine.name, engine=engine)
             if engine.name == "nemotron":

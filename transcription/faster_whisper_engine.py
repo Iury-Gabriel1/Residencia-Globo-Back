@@ -66,28 +66,35 @@ class FasterWhisperEngine(TranscriptionEngine):
             supports_token_streaming=False,
         )
 
-    async def transcribe_samples(self, samples: bytes, sample_rate: int = SAMPLE_RATE) -> str:
+    async def transcribe_samples(
+        self,
+        samples: bytes,
+        sample_rate: int = SAMPLE_RATE,
+        initial_prompt: str | None = None,
+    ) -> str:
         await self.ensure_ready()
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "chunk.wav"
             write_wav(path, samples, sample_rate)
-            return await asyncio.to_thread(self._transcribe_file, path)
+            return await asyncio.to_thread(self._transcribe_file, path, initial_prompt)
 
-    def _transcribe_file(self, path: Path) -> str:
+    def _transcribe_file(self, path: Path, initial_prompt: str | None = None) -> str:
         model = self._model
         if model is None:
             raise RuntimeError("Modelo faster-whisper não inicializado.")
+        kwargs: dict[str, object] = {
+            "language": "pt",
+            "beam_size": 5,
+            "vad_filter": True,
+            "condition_on_previous_text": False,
+            "no_speech_threshold": 0.6,
+            "log_prob_threshold": -1.0,
+            "compression_ratio_threshold": 2.4,
+        }
+        if initial_prompt:
+            kwargs["initial_prompt"] = initial_prompt[:240]
         with self._inference_lock:
-            segments, _ = model.transcribe(
-                str(path),
-                language="pt",
-                beam_size=5,
-                vad_filter=True,
-                condition_on_previous_text=False,
-                no_speech_threshold=0.6,
-                log_prob_threshold=-1.0,
-                compression_ratio_threshold=2.4,
-            )
+            segments, _ = model.transcribe(str(path), **kwargs)
             return " ".join(segment.text.strip() for segment in segments).strip()
 
 

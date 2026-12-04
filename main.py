@@ -8,7 +8,7 @@ import logging
 import os
 import re
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -21,7 +21,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 from starlette.websockets import WebSocketState
 
-from alignment import AlignmentTracker, align_transcript, normalize_words
+from alignment import (
+    AlignmentTracker,
+    SessionAlignmentEngine,
+    align_transcript,
+    normalize_words,
+    page_words,
+)
 from speech_metrics import compute_segment_metrics, validate_live_metrics
 from vad import VoiceActivityDetector
 from database import (
@@ -81,11 +87,13 @@ session_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 message_cache: dict[str, dict[str, float]] = defaultdict(dict)
 client_sequences: dict[str, dict[str, int]] = defaultdict(dict)
 alignment_trackers: dict[str, AlignmentTracker] = defaultdict(AlignmentTracker)
+session_engines: dict[str, SessionAlignmentEngine] = defaultdict(SessionAlignmentEngine)
 latest_speech_metrics: dict[str, dict[str, Any]] = {}
 last_alignment_by_session: dict[str, dict[str, Any]] = {}
 voice_detectors: dict[str, VoiceActivityDetector] = defaultdict(VoiceActivityDetector)
 segment_results: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
-segment_sequences: dict[str, set[str]] = defaultdict(set)
+segment_sequences: dict[str, deque[str]] = defaultdict(lambda: deque(maxlen=250))
+pending_event_recovery: dict[str, list[dict[str, Any]]] = defaultdict(list)
 model_warmup_task: asyncio.Task[None] | None = None
 background_tasks: set[asyncio.Task[Any]] = set()
 
@@ -223,7 +231,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -443,7 +451,12 @@ async def publish_speech_metrics(session_id: str, metrics: dict[str, Any]) -> No
     latest_speech_metrics[session_id] = metrics
     await broadcast(
         session_id,
-        {"type": "speech_metrics", "sessionId": session_id, "metrics": metrics},
+        {
+            "type": "speech_metrics",
+            "sessionId": session_id,
+            "source": metrics.get("source", "asr"),
+            "metrics": metrics,
+        },
     )
 
 
@@ -528,6 +541,21 @@ def _speech_fingerprint(intent: str, transcript: str) -> str:
     return " ".join(words[-12:])
 
 
+async def _is_tombstoned(
+    db: AsyncSession, session_id: str, intent: str, transcript: str, event_id: int | None = None
+) -> bool:
+    fingerprint = _speech_fingerprint(intent, transcript)
+    tombstones = (
+        await db.execute(
+            select(SpeechEventTombstone)
+            .where(SpeechEventTombstone.session_id == session_id)
+        )
+    ).scalars().all()
+    if event_id is not None and any(record.event_id == event_id for record in tombstones):
+        return True
+    return bool(fingerprint and any(record.fingerprint == fingerprint for record in tombstones))
+
+
 async def _persist_speech_event(
     db: AsyncSession,
     session_id: str,
@@ -538,16 +566,29 @@ async def _persist_speech_event(
     transcript: str,
     message: str,
     metrics: dict[str, Any],
+    existing_event_id: int | None = None,
 ) -> SpeechEventRecord | None:
-    fingerprint = _speech_fingerprint(intent, transcript)
-    tombstones = (
-        await db.execute(
-            select(SpeechEventTombstone)
-            .where(SpeechEventTombstone.session_id == session_id)
-        )
-    ).scalars().all()
-    if any(record.fingerprint == fingerprint for record in tombstones if fingerprint):
+    if await _is_tombstoned(db, session_id, intent, transcript, existing_event_id):
         return None
+    if existing_event_id is not None:
+        existing_record = (
+            await db.execute(
+                select(SpeechEventRecord).where(
+                    SpeechEventRecord.session_id == session_id,
+                    SpeechEventRecord.id == existing_event_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing_record is not None:
+            existing_record.transcript = transcript[:4000]
+            existing_record.confidence = max(existing_record.confidence, confidence)
+            existing_record.message = message
+            existing_record.story_id = story_id
+            existing_record.page_id = page_id
+            existing_record.metrics = metrics
+            return existing_record
+
+    fingerprint = _speech_fingerprint(intent, transcript)
     if fingerprint:
         recent = (
             await db.execute(
@@ -591,6 +632,84 @@ async def _persist_speech_event(
     return record
 
 
+async def _build_initial_prompt(session_id: str) -> str | None:
+    try:
+        async with session_factory() as db:
+            current = await read_session(db, session_id)
+        if not current or not current.get("editorialStories"):
+            return None
+        stories = current["editorialStories"]
+        story_index = min(current["selectedStory"], len(stories) - 1)
+        pages = stories[story_index].get("pages") or []
+        if not pages:
+            return None
+        page_index = min(current["pageIndex"], len(pages) - 1)
+        page = pages[page_index]
+        tail = " ".join(session_engines[session_id].recent_tail_raw[-8:])
+        snippet = " ".join(filter(None, [stories[story_index].get("headline", ""), page.get("text", ""), page.get("secondary", "")]))
+        return f"{tail} {snippet}".strip()[:240] or None
+    except Exception:
+        return None
+
+
+def _serialize_speech_event(record: SpeechEventRecord, chronological_index: int | None = None) -> dict[str, Any]:
+    metrics = record.metrics or {}
+    payload: dict[str, Any] = {
+        "id": record.id,
+        "intent": record.intent,
+        "confidence": record.confidence,
+        "transcript": record.transcript,
+        "message": record.message,
+        "storyId": record.story_id,
+        "pageId": record.page_id,
+        "originalText": metrics.get("originalText", ""),
+        "spokenText": metrics.get("spokenText", record.transcript),
+        "improvisedText": metrics.get("improvisedText", metrics.get("spokenText", record.transcript)),
+        "previousText": metrics.get("previousText", ""),
+        "nextText": metrics.get("nextText", ""),
+        "storyIndex": metrics.get("storyIndex"),
+        "pageIndex": metrics.get("pageIndex"),
+        "pageTitle": metrics.get("pageTitle", ""),
+        "pageLabel": metrics.get("pageLabel", ""),
+        "cursorWord": metrics.get("cursorWord"),
+        "totalWords": metrics.get("totalWords"),
+        "positionPercent": metrics.get("positionPercent"),
+        "status": metrics.get("status", "saved"),
+        "metrics": metrics,
+        "createdAt": record.created_at.isoformat() if record.created_at else None,
+    }
+    if chronological_index is not None:
+        payload["chronologicalIndex"] = chronological_index
+    return payload
+
+
+async def _flush_pending_recovery(db: AsyncSession, session_id: str) -> None:
+    queued = pending_event_recovery.get(session_id)
+    if not queued:
+        return
+    remaining: list[dict[str, Any]] = []
+    for item in queued:
+        try:
+            await _persist_speech_event(
+                db,
+                session_id=session_id,
+                story_id=item["story_id"],
+                page_id=item["page_id"],
+                intent=item["intent"],
+                confidence=item["confidence"],
+                transcript=item["transcript"],
+                message=item["message"],
+                metrics=item["metrics"],
+                existing_event_id=item.get("existing_event_id"),
+            )
+        except Exception:
+            remaining.append(item)
+    if remaining:
+        pending_event_recovery[session_id] = remaining[-50:]
+    else:
+        pending_event_recovery.pop(session_id, None)
+
+
 async def apply_speech_alignment(
     session_id: str,
     transcript: str,
@@ -617,25 +736,37 @@ async def apply_speech_alignment(
         started_at=started_at,
         ended_at=ended_at,
     )
-    async with session_locks[session_id]:
+    improv_broadcast_event: dict[str, Any] | None = None
+    event_to_recover: dict[str, Any] | None = None
+    try:
+      async with session_locks[session_id]:
         async with session_factory() as db:
+            await _flush_pending_recovery(db, session_id)
             current = await read_session(db, session_id)
             if current is None or not current["editorialStories"]:
                 return None
             story_index = min(current["selectedStory"], len(current["editorialStories"]) - 1)
             pages = current["editorialStories"][story_index]["pages"]
             page_index = min(current["pageIndex"], len(pages) - 1) if pages else 0
-            words = align_transcript(
+            current_cursor = (
+                int(len(page_words(current["editorialStories"][story_index], pages[page_index])) * current["scrollPosition"])
+                if pages
+                else 0
+            )
+            engine = session_engines[session_id]
+            words, should_apply_engine, improv_payload = engine.process(
                 current["editorialStories"],
                 story_index,
                 page_index,
-                int(len(pages[page_index]["text"].split()) * current["scrollPosition"]) if pages else 0,
+                current_cursor,
                 transcript,
+                pause_ms=pause_ms,
+                speech_detected=speech_detected,
             )
-            tracker = alignment_trackers[session_id]
-            tracker.feed(words)
+            alignment_trackers[session_id] = engine.tracker
             manual_hold = bool(current.get("operatorOverride"))
-            should_apply = tracker.should_apply(words) and not manual_hold
+            should_apply = should_apply_engine and not manual_hold
+
             target_story = current["editorialStories"][words.story_index]
             target_pages = target_story["pages"]
             target_page = target_pages[min(words.page_index, len(target_pages) - 1)] if target_pages else None
@@ -645,10 +776,22 @@ async def apply_speech_alignment(
                 target_page.get("text", "") if target_page else "",
                 target_page.get("secondary", "") if target_page else "",
             ]))
+            position_percent = round(words.cursor_word / max(1, words.total_words) * 100, 1) if words.total_words else 0.0
             persisted_metrics = {
                 **metrics.as_dict(),
                 "originalText": original_text,
-                "spokenText": transcript,
+                "spokenText": words.improvised_text or transcript,
+                "improvisedText": words.improvised_text or "",
+                "previousText": words.previous_text,
+                "nextText": words.next_text,
+                "storyIndex": words.story_index,
+                "pageIndex": words.page_index,
+                "pageTitle": target_page.get("title", "") if target_page else "",
+                "pageLabel": target_page.get("label", "") if target_page else "",
+                "cursorWord": words.cursor_word,
+                "totalWords": words.total_words,
+                "positionPercent": position_percent,
+                "confidenceLevel": words.confidence_level,
                 "status": "saved",
             }
             persisted_event: SpeechEventRecord | None = None
@@ -658,9 +801,81 @@ async def apply_speech_alignment(
                 current["scrollPosition"] = min(1.0, words.cursor_word / max(1, words.total_words))
                 # Movimento feito pela própria IA não caracteriza tomada manual.
                 current["operatorOverride"] = False
-            elif should_apply and words.intent in {"continuation", "omission", "repetition"}:
-                current["scrollPosition"] = min(1.0, words.cursor_word / max(1, words.total_words))
-            if words.intent in {"improvisation", "omission", "repetition", "page_change", "story_change", "resumption"}:
+            elif should_apply and words.intent in {"continuation", "omission", "repetition", "improvisation"}:
+                if words.total_words > 0:
+                    current["scrollPosition"] = min(1.0, words.cursor_word / max(1, words.total_words))
+
+            if improv_payload is not None:
+                improv_story = current["editorialStories"][improv_payload["storyIndex"]]
+                improv_page = improv_story["pages"][improv_payload["pageIndex"]]
+                improv_total = max(1, improv_payload["totalWords"])
+                improv_pct = round(improv_payload["cursorWord"] / improv_total * 100, 1)
+                improv_metrics = {
+                    **persisted_metrics,
+                    "spokenText": improv_payload["improvisedText"],
+                    "improvisedText": improv_payload["improvisedText"],
+                    "previousText": improv_payload["previousText"],
+                    "nextText": improv_payload["nextText"],
+                    "storyIndex": improv_payload["storyIndex"],
+                    "pageIndex": improv_payload["pageIndex"],
+                    "pageTitle": improv_page.get("title", ""),
+                    "pageLabel": improv_page.get("label", ""),
+                    "cursorWord": improv_payload["cursorWord"],
+                    "totalWords": improv_payload["totalWords"],
+                    "positionPercent": improv_pct,
+                    "startedAt": improv_payload.get("startedAt"),
+                }
+                improv_record = await _persist_speech_event(
+                    db,
+                    session_id=session_id,
+                    story_id=improv_payload["storyId"],
+                    page_id=improv_payload["pageId"],
+                    intent="improvisation",
+                    confidence=max(words.confidence, 0.72),
+                    transcript=improv_payload["improvisedText"],
+                    message="Trecho improvisado consolidado fora do roteiro.",
+                    metrics=improv_metrics,
+                    existing_event_id=improv_payload.get("existingEventId"),
+                )
+                event_to_recover = {
+                    "story_id": improv_payload["storyId"],
+                    "page_id": improv_payload["pageId"],
+                    "intent": "improvisation",
+                    "confidence": max(words.confidence, 0.72),
+                    "transcript": improv_payload["improvisedText"],
+                    "message": "Trecho improvisado consolidado fora do roteiro.",
+                    "metrics": improv_metrics,
+                    "existing_event_id": improv_payload.get("existingEventId"),
+                }
+                if improv_record is not None:
+                    await db.flush()
+                    if engine.pending_improv is not None:
+                        engine.pending_improv.persisted_event_id = improv_record.id
+                    if words.intent == "improvisation":
+                        persisted_event = improv_record
+                    else:
+                        improv_broadcast_event = {
+                            "intent": "improvisation",
+                            "confidence": improv_record.confidence,
+                            "confidenceLevel": "high",
+                            "storyIndex": improv_payload["storyIndex"],
+                            "pageIndex": improv_payload["pageIndex"],
+                            "cursorWord": improv_payload["cursorWord"],
+                            "totalWords": improv_payload["totalWords"],
+                            "positionPercent": improv_pct,
+                            "message": improv_record.message,
+                            "transcript": improv_payload["improvisedText"],
+                            "spokenText": improv_payload["improvisedText"],
+                            "improvisedText": improv_payload["improvisedText"],
+                            "previousText": improv_payload["previousText"],
+                            "nextText": improv_payload["nextText"],
+                            "pageTitle": improv_page.get("title", ""),
+                            "pageLabel": improv_page.get("label", ""),
+                            "eventId": improv_record.id,
+                            "applied": True,
+                            "manualHold": manual_hold,
+                        }
+            elif words.intent in {"omission", "repetition", "page_change", "story_change", "resumption"}:
                 persisted_event = await _persist_speech_event(
                     db,
                     session_id=session_id,
@@ -672,22 +887,36 @@ async def apply_speech_alignment(
                     message=words.message,
                     metrics=persisted_metrics,
                 )
+                if persisted_event is not None:
+                    await db.flush()
+
             saved_state: dict[str, Any] | None = None
             if manual_hold:
                 # Somente o evento é persistido; o estado operacional permanece intacto.
                 await db.commit()
             else:
                 saved_state = await save_session(db, session_id, SessionState.model_validate(current))
+    except Exception:
+      logger.exception("Falha temporária ao persistir alinhamento da sessão %s; mantendo buffer de recuperação", session_id)
+      if event_to_recover is not None:
+          pending_event_recovery[session_id].append(event_to_recover)
+          pending_event_recovery[session_id] = pending_event_recovery[session_id][-50:]
+      return None
     event = words.as_dict()
     event["transcript"] = transcript[:1800]
     event["applied"] = should_apply
     event["manualHold"] = manual_hold
     event["originalText"] = original_text
-    event["spokenText"] = transcript[:1800]
+    event["spokenText"] = (words.improvised_text or transcript)[:1800]
+    event["positionPercent"] = position_percent
+    event["pageTitle"] = persisted_metrics["pageTitle"]
+    event["pageLabel"] = persisted_metrics["pageLabel"]
     event["metrics"] = persisted_metrics
     if persisted_event is not None:
         event["eventId"] = persisted_event.id
     last_alignment_by_session[session_id] = event
+    if improv_broadcast_event is not None:
+        await broadcast(session_id, {"type": "alignment", "sessionId": session_id, "alignment": improv_broadcast_event})
     await broadcast(session_id, {"type": "alignment", "sessionId": session_id, "alignment": event})
     await publish_speech_metrics(session_id, metrics.as_dict())
     if saved_state is not None:
@@ -844,6 +1073,26 @@ async def realtime_transcription_endpoint(
                     },
                 )
                 continue
+            if message_type == "vad_state":
+                active = bool(message.get("active", False))
+                pause_ms = min(30_000.0, max(0.0, float(message.get("pauseMs") or 0.0)))
+                prev = latest_speech_metrics.get(session_id) or {}
+                prev_ppm = float(prev.get("ppm") or 0.0) if active and prev.get("source") != "operator" else 0.0
+                prev_art = float(prev.get("articulationPpm") or prev_ppm) if active else 0.0
+                await publish_speech_metrics(
+                    session_id,
+                    {
+                        "words": int(prev.get("words") or 0) if active else 0,
+                        "durationMs": int(prev.get("durationMs") or 0) if active else 0,
+                        "pauseMs": 0 if active else round(pause_ms),
+                        "ppm": round(prev_ppm, 1),
+                        "articulationPpm": round(prev_art, 1),
+                        "active": active and prev_ppm > 0,
+                        "source": "vad",
+                        "updatedAt": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+                continue
 
             if message_type == "input_audio_buffer.append":
                 encoded_audio = message.get("audio")
@@ -865,11 +1114,12 @@ async def realtime_transcription_endpoint(
                 ):
                     await websocket.send_json({"type": "error", "message": "Tamanho do bloco de áudio inválido."})
                     continue
-                try:
-                    await asr_service.append_audio(session_id, audio_bytes, REALTIME_AUDIO_SAMPLE_RATE)
-                except Exception:
-                    await websocket.send_json({"type": "error", "message": "Falha ao processar o bloco de áudio."})
-                    continue
+                if not buffered_transcription:
+                    try:
+                        await asr_service.append_audio(session_id, audio_bytes, REALTIME_AUDIO_SAMPLE_RATE)
+                    except Exception:
+                        await websocket.send_json({"type": "error", "message": "Falha ao processar o bloco de áudio."})
+                        continue
                 audio_buffer.extend(audio_bytes)
                 voice_detectors[session_id].feed(audio_bytes)
                 continue
@@ -894,12 +1144,15 @@ async def realtime_transcription_endpoint(
                 else:
                     await websocket.send_json({"type": "input_audio_buffer.committed", "item_id": item_id, "duplicate": True})
                 continue
-            segment_sequences[session_id].add(item_id)
+            segment_sequences[session_id].append(item_id)
 
             audio_bytes = bytes(audio_buffer)
             audio_buffer.clear()
             if not audio_bytes:
-                segment_sequences[session_id].discard(item_id)
+                try:
+                    segment_sequences[session_id].remove(item_id)
+                except ValueError:
+                    pass
                 continue
 
             duration_ms = len(audio_bytes) / 2 / REALTIME_AUDIO_SAMPLE_RATE * 1000.0
@@ -920,9 +1173,18 @@ async def realtime_transcription_endpoint(
                     await asr_service.start_stream(session_id, delta_handler, model="nemotron")
                 else:
                     try:
-                        transcript = await run_in_threadpool(
-                            transcribe_pcm16_bytes, audio_bytes, REALTIME_AUDIO_SAMPLE_RATE, model
-                        )
+                        if transcribe_pcm16_bytes is _DEFAULT_TRANSCRIBE_PCM16:
+                            prompt_hint = await _build_initial_prompt(session_id)
+                            transcript = await asr_service.transcribe_pcm16(
+                                audio_bytes,
+                                REALTIME_AUDIO_SAMPLE_RATE,
+                                model,
+                                initial_prompt=prompt_hint,
+                            )
+                        else:
+                            transcript = await run_in_threadpool(
+                                transcribe_pcm16_bytes, audio_bytes, REALTIME_AUDIO_SAMPLE_RATE, model
+                            )
                     finally:
                         # Mantém o stream ativo para aceitar o próximo trecho.
                         await asr_service.cancel_stream(session_id, keep_buffer=True)
@@ -946,11 +1208,15 @@ async def realtime_transcription_endpoint(
                 started_at=started_at.isoformat(),
                 ended_at=ended_at.isoformat(),
             ).as_dict()
-            segment_results[session_id][item_id] = {
+            session_cache = segment_results[session_id]
+            session_cache[item_id] = {
                 "transcript": transcript,
                 "startedAt": started_at.isoformat(),
                 "endedAt": ended_at.isoformat(),
             }
+            while len(session_cache) > 250:
+                oldest_key = next(iter(session_cache))
+                session_cache.pop(oldest_key, None)
             await websocket.send_json(
                 {
                     "type": "conversation.item.input_audio_transcription.completed",
@@ -1024,6 +1290,7 @@ async def confirm_ai_resume(session_id: str, request: ResumeRequest) -> dict[str
             current["paused"] = False
             saved = await save_session(db, session_id, SessionState.model_validate(current))
         alignment_trackers[session_id].reset()
+        session_engines[session_id].reset()
         latest_speech_metrics.pop(session_id, None)
         await broadcast(
             session_id,
@@ -1041,13 +1308,19 @@ async def confirm_ai_resume(session_id: str, request: ResumeRequest) -> dict[str
 
 @app.get("/api/sessions/{session_id}/history")
 async def get_session_history(
-    session_id: str, limit: int = 1000, offset: int = 0
+    session_id: str,
+    limit: int = 1000,
+    offset: int = 0,
+    order: Literal["asc", "desc"] = "desc",
 ) -> dict[str, Any]:
     """Histórico paginado de eventos de fala para auditoria e DR."""
     validate_session_id(session_id)
     limit = max(1, min(5000, limit))
     offset = max(0, offset)
     async with session_factory() as db:
+        if pending_event_recovery.get(session_id):
+            await _flush_pending_recovery(db, session_id)
+            await db.commit()
         total = int(
             (
                 await db.execute(
@@ -1057,11 +1330,16 @@ async def get_session_history(
                 )
             ).scalar_one()
         )
+        sort_col = (
+            (SpeechEventRecord.created_at.asc(), SpeechEventRecord.id.asc())
+            if order == "asc"
+            else (SpeechEventRecord.created_at.desc(), SpeechEventRecord.id.desc())
+        )
         records = (
             await db.execute(
                 select(SpeechEventRecord)
                 .where(SpeechEventRecord.session_id == session_id)
-                .order_by(SpeechEventRecord.created_at.desc())
+                .order_by(*sort_col)
                 .limit(limit)
                 .offset(offset)
             )
@@ -1072,56 +1350,57 @@ async def get_session_history(
         "limit": limit,
         "offset": offset,
         "events": [
-            {
-                "id": record.id,
-                "intent": record.intent,
-                "confidence": record.confidence,
-                "transcript": record.transcript,
-                "message": record.message,
-                "storyId": record.story_id,
-                "pageId": record.page_id,
-                "originalText": (record.metrics or {}).get("originalText", ""),
-                "spokenText": (record.metrics or {}).get("spokenText", record.transcript),
-                "status": (record.metrics or {}).get("status", "saved"),
-                "metrics": record.metrics or {},
-                "createdAt": record.created_at.isoformat() if record.created_at else None,
-            }
-            for record in records
+            _serialize_speech_event(
+                record,
+                chronological_index=(offset + idx + 1) if order == "asc" else max(1, total - (offset + idx)),
+            )
+            for idx, record in enumerate(records)
         ],
     }
 
 
 @app.get("/api/sessions/{session_id}/events")
-async def get_speech_events(session_id: str, limit: int = 50) -> dict[str, Any]:
+async def get_speech_events(
+    session_id: str,
+    limit: int = 50,
+    order: Literal["asc", "desc"] = "desc",
+) -> dict[str, Any]:
     validate_session_id(session_id)
     limit = max(1, min(200, limit))
     async with session_factory() as db:
+        if pending_event_recovery.get(session_id):
+            await _flush_pending_recovery(db, session_id)
+            await db.commit()
+        total = int(
+            (
+                await db.execute(
+                    select(func.count())
+                    .select_from(SpeechEventRecord)
+                    .where(SpeechEventRecord.session_id == session_id)
+                )
+            ).scalar_one()
+        )
+        sort_col = (
+            (SpeechEventRecord.created_at.asc(), SpeechEventRecord.id.asc())
+            if order == "asc"
+            else (SpeechEventRecord.created_at.desc(), SpeechEventRecord.id.desc())
+        )
         records = (
             await db.execute(
                 select(SpeechEventRecord)
                 .where(SpeechEventRecord.session_id == session_id)
-                .order_by(SpeechEventRecord.created_at.desc())
+                .order_by(*sort_col)
                 .limit(limit)
             )
         ).scalars().all()
     return {
         "sessionId": session_id,
         "events": [
-            {
-                "id": record.id,
-                "intent": record.intent,
-                "confidence": record.confidence,
-                "transcript": record.transcript,
-                "message": record.message,
-                "storyId": record.story_id,
-                "pageId": record.page_id,
-                "originalText": (record.metrics or {}).get("originalText", ""),
-                "spokenText": (record.metrics or {}).get("spokenText", record.transcript),
-                "status": (record.metrics or {}).get("status", "saved"),
-                "metrics": record.metrics or {},
-                "createdAt": record.created_at.isoformat() if record.created_at else None,
-            }
-            for record in records
+            _serialize_speech_event(
+                record,
+                chronological_index=(idx + 1) if order == "asc" else max(1, total - idx),
+            )
+            for idx, record in enumerate(records)
         ],
     }
 
@@ -1192,6 +1471,7 @@ async def import_rundown(session_id: str, rundown: RundownImport) -> dict[str, A
             current_data["editorialStories"] = [story.model_dump() for story in rundown.stories]
             current_data["selectedStory"] = 0
             current_data["pageIndex"] = 0
+            current_data["scrollPosition"] = 0.0
             current_data["paused"] = True
             current_data["operatorOverride"] = True
             state = SessionState.model_validate(current_data)
@@ -1201,6 +1481,7 @@ async def import_rundown(session_id: str, rundown: RundownImport) -> dict[str, A
             {"type": "state", "sessionId": session_id, "state": saved_state, "source": "rundown-import"},
         )
     alignment_trackers.pop(session_id, None)
+    session_engines.pop(session_id, None)
     return {
         "ok": True,
         "sessionId": session_id,
@@ -1282,6 +1563,7 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str) -> None:
                             state = execute_command(state, message.model_dump(exclude_none=True))
                             if message.command == "resume_ai":
                                 alignment_trackers[session_id].reset()
+                                session_engines[session_id].reset()
                                 latest_speech_metrics.pop(session_id, None)
                         saved_state = await save_session(db, session_id, state)
                     outgoing = {

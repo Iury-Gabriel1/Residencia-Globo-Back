@@ -122,10 +122,16 @@ class TranscriptionService:
         return (samples * 32767).round().astype("<i2").tobytes()
 
     async def transcribe_pcm16(
-        self, data: bytes, sample_rate: int = SAMPLE_RATE, model: str = "whisper"
+        self,
+        data: bytes,
+        sample_rate: int = SAMPLE_RATE,
+        model: str = "whisper",
+        initial_prompt: str | None = None,
     ) -> str:
         validate_pcm16(data, sample_rate)
         engine = self._ensure_engine(model)
+        if isinstance(engine, FasterWhisperEngine) and initial_prompt:
+            return await engine.transcribe_samples(data, sample_rate, initial_prompt=initial_prompt)
         return await engine.transcribe_samples(data, sample_rate)
 
     async def transcribe_file(

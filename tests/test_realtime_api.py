@@ -23,6 +23,9 @@ def test_rundown_persistence_and_websocket_commands():
             )
             assert imported.status_code == 200
             assert imported.json()["storiesImported"] == len(rundown)
+            assert imported.json()["state"]["selectedStory"] == 0
+            assert imported.json()["state"]["pageIndex"] == 0
+            assert imported.json()["state"]["scrollPosition"] == 0.0
             assert imported.json()["pagesImported"] == sum(
                 len(story["pages"]) for story in rundown
             )
