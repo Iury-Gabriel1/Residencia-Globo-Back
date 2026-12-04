@@ -111,8 +111,11 @@ def model_label(model: str) -> str:
     return transcription_model_label(model)
 
 
-def transcription_vocabulary(state: dict[str, Any] | None) -> list[str]:
-    """Prioriza títulos e palavras-chave do roteiro para a transcrição Gemini."""
+def transcription_vocabulary(
+    state: dict[str, Any] | None,
+    cursor_word: int | None = None,
+) -> list[str]:
+    """Prioriza o contexto próximo ao cursor e as referências editoriais."""
     if not state:
         return []
     stories = state.get("editorialStories")
@@ -125,6 +128,44 @@ def transcription_vocabulary(state: dict[str, Any] | None) -> list[str]:
     )
     active_pages = stories[active_story].get("pages") or []
     active_page = min(max(int(state.get("pageIndex", 0)), 0), max(0, len(active_pages) - 1))
+    active_page_obj = active_pages[active_page] if active_pages else None
+    active_cursor = 0
+    active_header_words = 0
+    active_body_words: list[str] = []
+    if active_page_obj is not None:
+        active_story_obj = stories[active_story]
+        total_words = len(page_words(active_story_obj, active_page_obj))
+        active_cursor = (
+            min(total_words, max(0, cursor_word))
+            if cursor_word is not None
+            else int(
+                total_words
+                * min(1.0, max(0.0, float(state.get("scrollPosition", 0) or 0)))
+            )
+        )
+        active_header_words = len(
+            normalize_words(
+                " ".join(
+                    filter(
+                        None,
+                        [
+                            active_story_obj.get("headline", ""),
+                            active_page_obj.get("title", ""),
+                        ],
+                    )
+                )
+            )
+        )
+        active_body_words = re.findall(
+            r"[\wÀ-ÿ]+",
+            " ".join(
+                filter(None, [active_page_obj.get("text", ""), active_page_obj.get("secondary") or ""])
+            ),
+            re.UNICODE,
+        )
+        active_body_cursor = max(0, active_cursor - active_header_words)
+        context_start = max(0, active_body_cursor - 12)
+        active_body_words = active_body_words[context_start : active_body_cursor + 68]
     story_order = [
         active_story,
         *(index for index in range(len(stories)) if index != active_story),
@@ -153,10 +194,7 @@ def transcription_vocabulary(state: dict[str, Any] | None) -> list[str]:
             page = pages[page_index]
             add_term(page.get("title"))
             if story_index == active_story and page_index == active_page:
-                page_text = " ".join(
-                    filter(None, [page.get("text", ""), page.get("secondary") or ""])
-                )
-                for term in re.findall(r"[\wÀ-ÿ]+", page_text, re.UNICODE):
+                for term in active_body_words:
                     if len(term) >= 5:
                         add_term(term)
             keywords = page.get("keywords") or []
@@ -166,6 +204,24 @@ def transcription_vocabulary(state: dict[str, Any] | None) -> list[str]:
             if len(vocabulary) >= 100:
                 return vocabulary[:100]
     return vocabulary[:100]
+
+
+def session_transcription_vocabulary(
+    session_id: str,
+    state: dict[str, Any] | None,
+) -> list[str]:
+    if not state:
+        return []
+    alignment = last_alignment_by_session.get(session_id)
+    if (
+        alignment
+        and alignment.get("storyIndex") == state.get("selectedStory")
+        and alignment.get("pageIndex") == state.get("pageIndex")
+        and alignment.get("confidenceLevel") in {"high", "medium"}
+        and isinstance(alignment.get("cursorWord"), int)
+    ):
+        return transcription_vocabulary(state, alignment["cursorWord"])
+    return transcription_vocabulary(state)
 
 
 allowed_origins = [
@@ -810,6 +866,19 @@ async def apply_speech_alignment(
                 if pages
                 else 0
             )
+            previous_alignment = last_alignment_by_session.get(session_id)
+            if (
+                not current.get("operatorOverride")
+                and previous_alignment
+                and previous_alignment.get("storyIndex") == story_index
+                and previous_alignment.get("pageIndex") == page_index
+                and previous_alignment.get("confidenceLevel") in {"high", "medium"}
+                and isinstance(previous_alignment.get("cursorWord"), int)
+            ):
+                current_cursor = min(
+                    len(page_words(current["editorialStories"][story_index], pages[page_index])),
+                    max(0, previous_alignment["cursorWord"]),
+                )
             engine = session_engines[session_id]
             words, should_apply_engine, improv_payload = engine.process(
                 current["editorialStories"],
@@ -1109,8 +1178,11 @@ async def realtime_transcription_endpoint(
     try:
         try:
             async with session_factory() as db:
-                script_vocabulary = transcription_vocabulary(await read_session(db, session_id))
-            vocabulary_refresh_at = event_loop.time() + 15.0
+                script_vocabulary = session_transcription_vocabulary(
+                    session_id,
+                    await read_session(db, session_id),
+                )
+            vocabulary_refresh_at = event_loop.time() + 5.0
         except Exception:
             logger.exception(
                 "Falha ao carregar vocabulário editorial para a transcrição da sessão %s",
@@ -1254,10 +1326,11 @@ async def realtime_transcription_endpoint(
                     if event_loop.time() >= vocabulary_refresh_at:
                         try:
                             async with session_factory() as db:
-                                script_vocabulary = transcription_vocabulary(
-                                    await read_session(db, session_id)
+                                script_vocabulary = session_transcription_vocabulary(
+                                    session_id,
+                                    await read_session(db, session_id),
                                 )
-                            vocabulary_refresh_at = event_loop.time() + 15.0
+                            vocabulary_refresh_at = event_loop.time() + 5.0
                         except Exception:
                             logger.exception(
                                 "Falha ao atualizar vocabulário editorial da sessão %s",
@@ -1401,6 +1474,7 @@ async def confirm_ai_resume(session_id: str, request: ResumeRequest) -> dict[str
                 "revision": saved["revision"],
             },
         )
+        last_alignment_by_session.pop(session_id, None)
     return {"ok": True, "sessionId": session_id, "state": saved}
 
 
@@ -1582,6 +1656,7 @@ async def import_rundown(session_id: str, rundown: RundownImport) -> dict[str, A
         )
     alignment_trackers.pop(session_id, None)
     session_engines.pop(session_id, None)
+    last_alignment_by_session.pop(session_id, None)
     return {
         "ok": True,
         "sessionId": session_id,
@@ -1655,6 +1730,8 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str) -> None:
                             if message.state is None:
                                 raise ValueError("Mensagem sync sem estado.")
                             state = message.state
+                            if state.operatorOverride:
+                                last_alignment_by_session.pop(session_id, None)
                         else:
                             raw_state = message.state
                             if raw_state is None:
@@ -1665,6 +1742,11 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str) -> None:
                                 alignment_trackers[session_id].reset()
                                 session_engines[session_id].reset()
                                 latest_speech_metrics.pop(session_id, None)
+                                last_alignment_by_session.pop(session_id, None)
+                            elif message.command in {
+                                "take_control", "next", "previous", "select_story", "select_page"
+                            }:
+                                last_alignment_by_session.pop(session_id, None)
                         saved_state = await save_session(db, session_id, state)
                     outgoing = {
                         "type": "state" if message.type == "sync" else "command",

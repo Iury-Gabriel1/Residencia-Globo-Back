@@ -20,8 +20,8 @@ logger = logging.getLogger("teleprompter.asr")
 # Único modelo de reconhecimento suportado pelo produto.
 DEFAULT_MODEL = "gemini-4-live"
 DEFAULT_TIMEOUT_SECONDS = 12.0
-DEFAULT_FINAL_GRACE_SECONDS = 0.8
-SEND_CHUNK_BYTES = 3_200  # ~100 ms de PCM16 mono a 16 kHz
+DEFAULT_FINAL_GRACE_SECONDS = 0.45
+SEND_CHUNK_BYTES = 12_800  # ~400 ms de PCM16 mono a 16 kHz
 LEGACY_MODEL_ALIASES = {"gemini-3.5-transcribe-live": DEFAULT_MODEL}
 
 

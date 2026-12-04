@@ -39,14 +39,16 @@ o backend migra automaticamente para `gemini-4-live`.
 A transcrição ao vivo usa o WebSocket `/ws/{session_id}/transcription`: PCM mono
 24 kHz em base64, buffer por trecho e uma conexão Live curta por commit. Cada
 trecho é isolado: uma falha do Gemini não encerra o WebSocket nem a captura do
-microfone. `GEMINI_TIMEOUT_SECONDS` limita toda a operação de cada trecho,
-incluindo conexão, envio de áudio e resposta (padrão 12 s), e
+microfone. O envio usa blocos de 400 ms e aguarda até 0,45 s pela transcrição
+final após a última resposta (ajustável por `GEMINI_FINAL_GRACE_SECONDS`).
+`GEMINI_TIMEOUT_SECONDS` limita toda a operação de cada trecho, incluindo
+conexão, envio de áudio e resposta (padrão 12 s), e
 `GEMINI_MAX_ATTEMPTS` o número de tentativas. `GET /api/asr/status` mostra o
 estado do Gemini sem expor segredos.
 
 Na captura ao vivo, títulos, manchetes e palavras-chave do roteiro são enviados
-como vocabulário contextual do Gemini (até 100 termos, incluindo palavras da
-página ativa e atualizado durante a sessão). Frases curtas com correspondência forte, como “A
+como vocabulário contextual do Gemini (até 100 termos da região atual do
+roteiro, atualizado a cada 5 s). Frases curtas com correspondência forte, como “A
 prefeitura”, também podem avançar o ponto confirmado; o teleprompter destaca
 as palavras reconhecidas até esse ponto. O alinhador também reconhece títulos
 únicos de outras páginas para trocar de página imediatamente; títulos ambíguos

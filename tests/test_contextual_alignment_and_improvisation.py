@@ -203,6 +203,39 @@ def test_transcription_vocabulary_prioritizes_active_page_and_limits_to_one_hund
     assert "treinamento" in vocabulary
 
 
+def test_transcription_vocabulary_tracks_the_last_aligned_word(monkeypatch):
+    body = " ".join(f"termo{index:03d}" for index in range(180))
+    stories = [{
+        "id": "s1",
+        "headline": "Reportagem especial",
+        "pages": [{
+            "id": "p1",
+            "title": "Bloco único",
+            "label": "TEXTO",
+            "text": body,
+            "keywords": [],
+        }],
+    }]
+
+    state = {
+        "editorialStories": stories,
+        "selectedStory": 0,
+        "pageIndex": 0,
+        "scrollPosition": 0,
+    }
+    monkeypatch.setitem(main.last_alignment_by_session, "vocabulary-cursor", {
+        "storyIndex": 0,
+        "pageIndex": 0,
+        "cursorWord": 150,
+        "confidenceLevel": "high",
+    })
+
+    vocabulary = main.session_transcription_vocabulary("vocabulary-cursor", state)
+
+    assert "termo000" not in vocabulary
+    assert "termo150" in vocabulary
+
+
 def test_inline_improvisation_extracts_added_text_and_preserves_cursor():
     stories = _sample_stories()
     res = align_transcript(

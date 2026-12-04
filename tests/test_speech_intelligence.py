@@ -170,6 +170,12 @@ def test_manual_control_blocks_ai_and_requires_explicit_resume():
     with TestClient(main.app) as client:
         imported = client.post("/api/sessions/dr-test/rundown", json={"stories": rundown})
         assert imported.status_code == 200
+        main.last_alignment_by_session["dr-test"] = {
+            "storyIndex": 0,
+            "pageIndex": 0,
+            "cursorWord": 8,
+            "confidenceLevel": "high",
+        }
         with client.websocket_connect("/ws/dr-test") as websocket:
             websocket.receive_json()
             websocket.send_json(
@@ -184,6 +190,7 @@ def test_manual_control_blocks_ai_and_requires_explicit_resume():
             )
             controlled = websocket.receive_json()["state"]
         assert controlled["operatorOverride"] is True
+        assert "dr-test" not in main.last_alignment_by_session
 
         alignment = asyncio.run(
             main.apply_speech_alignment(
@@ -200,6 +207,12 @@ def test_manual_control_blocks_ai_and_requires_explicit_resume():
         unchanged = client.get("/api/sessions/dr-test/state").json()["state"]
         assert unchanged["operatorOverride"] is True
         assert unchanged["scrollPosition"] == controlled["scrollPosition"]
+        main.last_alignment_by_session["dr-test"] = {
+            "storyIndex": 0,
+            "pageIndex": 0,
+            "cursorWord": 8,
+            "confidenceLevel": "high",
+        }
 
         resumed = client.post(
             "/api/sessions/dr-test/resume-ai",
@@ -209,6 +222,7 @@ def test_manual_control_blocks_ai_and_requires_explicit_resume():
         assert resumed.json()["ok"] is True
         assert resumed.json()["state"]["operatorOverride"] is False
         assert resumed.json()["state"]["paused"] is False
+        assert "dr-test" not in main.last_alignment_by_session
 
 
 def test_history_exposes_metrics_with_pagination():
