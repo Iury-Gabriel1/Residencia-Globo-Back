@@ -39,14 +39,18 @@ o backend migra automaticamente para `gemini-4-live`.
 A transcrição ao vivo usa o WebSocket `/ws/{session_id}/transcription`: PCM mono
 24 kHz em base64, buffer por trecho e uma conexão Live curta por commit. Cada
 trecho é isolado: uma falha do Gemini não encerra o WebSocket nem a captura do
-microfone. `GEMINI_TIMEOUT_SECONDS` controla o limite por trecho (padrão 12 s) e
+microfone. `GEMINI_TIMEOUT_SECONDS` limita toda a operação de cada trecho,
+incluindo conexão, envio de áudio e resposta (padrão 12 s), e
 `GEMINI_MAX_ATTEMPTS` o número de tentativas. `GET /api/asr/status` mostra o
 estado do Gemini sem expor segredos.
 
 Na captura ao vivo, títulos, manchetes e palavras-chave do roteiro são enviados
-como vocabulário contextual do Gemini (até 100 termos, atualizado durante a
-sessão). O alinhador também reconhece títulos únicos de outras páginas para
-trocar de página imediatamente; títulos ambíguos não provocam saltos.
+como vocabulário contextual do Gemini (até 100 termos, incluindo palavras da
+página ativa e atualizado durante a sessão). Frases curtas com correspondência forte, como “A
+prefeitura”, também podem avançar o ponto confirmado; o teleprompter destaca
+as palavras reconhecidas até esse ponto. O alinhador também reconhece títulos
+únicos de outras páginas para trocar de página imediatamente; títulos ambíguos
+não provocam saltos.
 
 O alinhamento compara a fala ao roteiro e classifica continuidade, omissão, repetição, retomada, improviso e mudança de página/matéria, com confiança e estabilização. Eventos são persistidos e transmitidos como `alignment`. O VAD local mede pausas a partir do PCM e o servidor calcula PPM real (`ppm`), PPM de articulação (`articulationPpm`), duração e janelas temporais por trecho; as métricas são transmitidas como `speech_metrics` e anexadas aos eventos de fala. O acesso ao microfone requer HTTPS ou `localhost`.
 

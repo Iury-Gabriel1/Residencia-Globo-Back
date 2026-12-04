@@ -152,6 +152,13 @@ def transcription_vocabulary(state: dict[str, Any] | None) -> list[str]:
         for page_index in page_order:
             page = pages[page_index]
             add_term(page.get("title"))
+            if story_index == active_story and page_index == active_page:
+                page_text = " ".join(
+                    filter(None, [page.get("text", ""), page.get("secondary") or ""])
+                )
+                for term in re.findall(r"[\wÀ-ÿ]+", page_text, re.UNICODE):
+                    if len(term) >= 5:
+                        add_term(term)
             keywords = page.get("keywords") or []
             if isinstance(keywords, list):
                 for keyword in keywords:

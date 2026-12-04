@@ -178,7 +178,10 @@ class GeminiEngine(TranscriptionEngine):
         last_error: BaseException | None = None
         for attempt in range(1, self._max_attempts + 1):
             try:
-                return await self._transcribe_once(audio_bytes, on_partial, custom_vocabulary)
+                return await asyncio.wait_for(
+                    self._transcribe_once(audio_bytes, on_partial, custom_vocabulary),
+                    timeout=self._timeout_seconds,
+                )
             except asyncio.CancelledError:
                 raise
             except BaseException as error:

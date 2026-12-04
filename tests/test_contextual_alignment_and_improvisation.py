@@ -123,6 +123,31 @@ def test_isolated_single_word_or_ambiguous_phrase_never_jumps_pages():
     assert ambiguous.page_index == 0
 
 
+def test_exact_short_phrase_advances_cursor_without_jumping_to_a_different_page():
+    stories = _sample_stories()
+    stories[0]["pages"][0]["text"] = "A prefeitura abriu novas unidades para atendimento."
+
+    result, should_apply, _ = SessionAlignmentEngine().process(
+        stories, 0, 0, 0, "A prefeitura"
+    )
+
+    expected_end = page_words(stories[0], stories[0]["pages"][0]).index("prefeitura") + 1
+    assert result.intent == "continuation"
+    assert should_apply is True
+    assert result.confidence_level == "high"
+    assert result.cursor_word == expected_end
+    assert result.matched_words == 2
+
+
+def test_short_phrase_outside_current_script_does_not_move_the_cursor():
+    stories = _sample_stories()
+
+    result = align_transcript(stories, 0, 0, 0, "A prefeitura")
+
+    assert result.intent == "waiting"
+    assert result.cursor_word == 0
+
+
 def test_speaking_another_page_title_switches_immediately_and_starts_at_its_body():
     stories = _sample_stories()
 
@@ -172,9 +197,10 @@ def test_transcription_vocabulary_prioritizes_active_page_and_limits_to_one_hund
         "pageIndex": 1,
     })
 
-    assert vocabulary[:3] == ["Saúde Digital", "Expansão", "termo 0"]
+    assert vocabulary[:3] == ["Saúde Digital", "Expansão", "segunda"]
     assert len(vocabulary) == 100
     assert len(vocabulary) == len(set(vocabulary))
+    assert "treinamento" in vocabulary
 
 
 def test_inline_improvisation_extracts_added_text_and_preserves_cursor():

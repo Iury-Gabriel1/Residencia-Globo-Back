@@ -503,6 +503,32 @@ def _match_page_title(
     )
 
 
+def _match_short_phrase(
+    script: list[str],
+    spoken: list[str],
+    cursor_word: int,
+) -> tuple[int, int] | None:
+    """Encontra uma frase curta exata perto do cursor, sem saltar pelo roteiro."""
+    if not 2 <= len(spoken) <= 3 or len(script) < len(spoken):
+        return None
+
+    first = max(0, cursor_word - 8)
+    last = min(len(script) - len(spoken), cursor_word + max(24, len(spoken) * 4))
+    matches = [
+        start
+        for start in range(first, last + 1)
+        if all(
+            word_similarity(expected, actual) >= 0.9
+            for expected, actual in zip(script[start : start + len(spoken)], spoken)
+        )
+    ]
+    if not matches:
+        return None
+
+    start = min(matches, key=lambda candidate: (abs(candidate - cursor_word), candidate))
+    return start, start + len(spoken)
+
+
 def align_transcript(
     stories: list[dict[str, Any]],
     current_story: int,
@@ -528,7 +554,40 @@ def align_transcript(
     if title_match is not None:
         return title_match
 
+    current_words = page_words(stories[safe_story], safe_pages[safe_page]) if safe_pages else []
+    current_body_offset = page_body_offset(stories[safe_story], safe_pages[safe_page]) if safe_pages else 0
     if len(spoken) < 4:
+        short_match = _match_short_phrase(
+            current_words,
+            spoken,
+            cursor_word,
+        )
+        if short_match is not None:
+            start, end = short_match
+            next_expected = " ".join(current_words[end : end + 8])
+            previous_text, next_text = _excerpt_around(
+                stories[safe_story],
+                safe_pages[safe_page],
+                start,
+                end,
+            )
+            return AlignmentResult(
+                "continuation",
+                0.93,
+                safe_story,
+                safe_page,
+                end,
+                len(current_words),
+                next_expected,
+                "Trecho reconhecido exatamente no roteiro.",
+                confidence_level="high",
+                matched_words=end - start,
+                matched_content_words=sum(
+                    word not in _STOPWORDS for word in spoken
+                ),
+                previous_text=previous_text,
+                next_text=next_text,
+            )
         return AlignmentResult(
             "waiting",
             0.0,
@@ -541,8 +600,6 @@ def align_transcript(
             confidence_level="insufficient",
         )
 
-    current_words = page_words(stories[safe_story], safe_pages[safe_page]) if safe_pages else []
-    current_body_offset = page_body_offset(stories[safe_story], safe_pages[safe_page]) if safe_pages else 0
     near_page_end = bool(current_words) and cursor_word >= max(current_body_offset + 2, int(len(current_words) * 0.65))
 
     candidates: list[tuple[float, int, int, _WindowMatch, list[str], int]] = []

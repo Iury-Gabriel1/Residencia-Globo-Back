@@ -202,3 +202,18 @@ def test_transcription_failure_is_wrapped_after_retries():
 
     assert attempts["count"] == 2
     assert engine._detail
+
+
+def test_timeout_covers_audio_upload_as_well_as_transcription_response():
+    class SlowSendSession(FakeSession):
+        async def send_realtime_input(self, *, audio=None, audio_stream_end=None) -> None:
+            if audio is not None:
+                await asyncio.sleep(0.2)
+            await super().send_realtime_input(audio=audio, audio_stream_end=audio_stream_end)
+
+    engine = _engine_with(SlowSendSession())
+    engine._timeout_seconds = 0.05
+    engine._max_attempts = 1
+
+    with pytest.raises(GeminiTranscriptionError):
+        asyncio.run(engine.transcribe_samples(array.array("f", [0.0] * 1_600), 16_000))
